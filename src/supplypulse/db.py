@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import logging
+import os
 from pathlib import Path
 
 try:
@@ -21,17 +22,30 @@ log = logging.getLogger("supplypulse.db")
 SQL_DIR = Path(__file__).resolve().parents[2] / "sql"
 
 
+def _pg_connect_args(s) -> dict:
+    is_local = s.postgres_host in ("localhost", "127.0.0.1", "postgres", "::1")
+    args: dict = {"connect_timeout": 3 if is_local else 10}
+    sslmode = os.getenv("POSTGRES_SSLMODE") or os.getenv("PGSSLMODE")
+    if not sslmode and s.postgres_host.endswith((".supabase.co", ".supabase.com")):
+        sslmode = "require"
+    if sslmode:
+        args["sslmode"] = sslmode
+    return args
+
+
 def get_engine() -> Engine:
-    connect_args = {"connect_timeout": 3} if get_settings().database_url.drivername.startswith("postgres") else {}
-    return create_engine(get_settings().database_url, pool_pre_ping=True, connect_args=connect_args)
+    s = get_settings()
+    connect_args = _pg_connect_args(s) if s.database_url.drivername.startswith("postgres") else {}
+    return create_engine(s.database_url, pool_pre_ping=True, connect_args=connect_args)
 
 
 def get_connection():
     s = get_settings()
+    extra = _pg_connect_args(s)
     return psycopg2.connect(
         host=s.postgres_host, port=s.postgres_port, user=s.postgres_user,
         password=s.postgres_password, dbname=s.postgres_db,
-        connect_timeout=3,
+        **extra,
     )
 
 

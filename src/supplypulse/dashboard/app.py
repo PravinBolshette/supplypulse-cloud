@@ -1213,11 +1213,24 @@ def selected_map_marker(click_data):
     return points[0].get("customdata", no_update) if points else no_update
 
 
+def _expected_public_origin() -> str:
+    explicit = os.getenv("PUBLIC_BASE_URL")
+    if explicit:
+        return explicit.rstrip("/")
+    render_url = os.getenv("RENDER_EXTERNAL_URL")
+    if render_url:
+        return render_url.rstrip("/")
+    railway = os.getenv("RAILWAY_PUBLIC_DOMAIN")
+    if railway:
+        return f"https://{railway}".rstrip("/")
+    return "http://localhost:8050"
+
+
 @app.server.before_request
 def protect_browser_mutations():
     if request.method not in ("GET", "HEAD", "OPTIONS"):
         origin = request.headers.get("Origin")
-        expected = os.getenv("PUBLIC_BASE_URL", "http://localhost:8050").rstrip("/")
+        expected = _expected_public_origin()
         if (origin and origin != expected) or (not origin and os.getenv("ENVIRONMENT") == "production"):
             abort(403)
 

@@ -1,0 +1,30 @@
+services:
+  - type: web
+    name: supplypulse
+    runtime: docker
+    dockerfilePath: ./docker/Dockerfile.cloud
+    plan: free
+    healthCheckPath: /
+    envVars:
+      - key: ENVIRONMENT
+        value: demo
+      - key: ALLOW_DEMO_AUTH
+        value: "false"
+      - key: ALLOW_CLOUD_DEMO_SEED
+        value: "true"
+      - key: POSTGRES_HOST
+        value: aws-0-ap-south-1.pooler.supabase.com
+      - key: POSTGRES_PORT
+        value: "5432"
+      - key: POSTGRES_DB
+        value: postgres
+      - key: POSTGRES_USER
+        value: postgres.jxahzdlenbgnfrfgpkyo
+      - key: POSTGRES_SSLMODE
+        value: require
+      - key: POSTGRES_PASSWORD
+        sync: false
+      - key: DASH_SESSION_SECRET
+        generateValue: true
+      - key: API_TOKEN
+        generateValue: true
