@@ -20,3 +20,5 @@ scripts
 *.zip
 *.gz
 .env
+pyproject.toml
+requirements-linux-py311.lock
