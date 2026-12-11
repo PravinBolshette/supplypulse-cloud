@@ -49,7 +49,13 @@ def get_engine() -> Engine:
     with _ENGINE_LOCK:
         eng = _ENGINE_CACHE.get(key)
         if eng is None:
-            pool_kw = {"pool_size": 5, "max_overflow": 10, "pool_recycle": 300} if is_pg else {}
+            if is_pg:
+                if os.getenv("VERCEL") == "1":
+                    pool_kw = {"pool_size": 2, "max_overflow": 3, "pool_recycle": 120}
+                else:
+                    pool_kw = {"pool_size": 5, "max_overflow": 10, "pool_recycle": 300}
+            else:
+                pool_kw = {}
             eng = create_engine(s.database_url, pool_pre_ping=True, connect_args=connect_args, **pool_kw)
             _ENGINE_CACHE[key] = eng
         return eng

@@ -18,6 +18,13 @@ class ServerSession(CallbackDict, SessionMixin):
 
 class DatabaseSessionInterface(SessionInterface):
     def open_session(self, app, request):
+        if request.path.startswith(("/assets/", "/_dash-component-suites/")) or request.path in (
+            "/favicon.ico",
+            "/_favicon.ico",
+            "/_dash-layout",
+            "/_dash-dependencies",
+        ):
+            return ServerSession()
         sid = request.cookies.get(self.get_cookie_name(app))
         if not sid:
             return ServerSession()
