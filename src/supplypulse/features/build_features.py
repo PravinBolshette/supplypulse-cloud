@@ -12,11 +12,11 @@ Rules that keep the features honest:
 from __future__ import annotations
 
 import logging
+import math
 import time
 
 import numpy as np
 import pandas as pd
-from scipy.stats import norm
 from sqlalchemy import text
 
 from supplypulse.data_gen.erp_generator import COUNTRIES
@@ -362,7 +362,11 @@ def update_inventory_features(inv: pd.DataFrame) -> None:
 
     mu, sig = inv.dem_mean_28d.fillna(inv.avg_daily_usage), inv.dem_std_28d.fillna(1.0).clip(lower=0.5)
     z = (inv.on_hand + inv.inbound_14d - mu * HORIZON) / (sig * np.sqrt(HORIZON))
-    inv["stockout_prob_14d"] = 1 - norm.cdf(z)
+    try:
+        from scipy.stats import norm
+        inv["stockout_prob_14d"] = 1 - norm.cdf(z)
+    except ImportError:
+        inv["stockout_prob_14d"] = 1 - 0.5 * (1.0 + np.vectorize(math.erf)(z / math.sqrt(2.0)))
     inv["cover_after_inbound"] = (inv.on_hand + inv.inbound_14d) / inv.avg_daily_usage
 
 
