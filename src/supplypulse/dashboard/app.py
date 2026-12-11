@@ -1231,6 +1231,14 @@ def selected_map_marker(click_data):
 
 def _expected_public_origin() -> str:
     explicit = os.getenv("PUBLIC_BASE_URL")
+    if os.getenv("VERCEL") == "1" and request.host:
+        vercel_hosts = {
+            os.getenv("VERCEL_URL"),
+            os.getenv("VERCEL_BRANCH_URL"),
+            os.getenv("VERCEL_PROJECT_PRODUCTION_URL"),
+        }
+        if not explicit or explicit.startswith(("http://localhost", "http://127.0.0.1")) or request.host in vercel_hosts:
+            return f"https://{request.host}".rstrip("/")
     if explicit:
         return explicit.rstrip("/")
     if os.getenv("VERCEL") == "1" and request.host:
