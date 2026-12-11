@@ -15,7 +15,6 @@ import joblib
 import numpy as np
 import pandas as pd
 from sqlalchemy import text
-from xgboost import XGBClassifier
 
 from supplypulse.db import get_engine
 from supplypulse.models.common import DESCRIPTIONS, MODEL_DIR
@@ -258,6 +257,8 @@ def _get_ml_stockpoint_scorer():
         _MODEL_CACHE["directory"] = str(directory)
     if "model" not in _MODEL_CACHE:
         try:
+            from xgboost import XGBClassifier
+
             m = XGBClassifier()
             m.load_model(directory / "stockpoint_xgb.json")
             cal = joblib.load(directory / "stockpoint_calibrator.joblib")

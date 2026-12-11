@@ -51,6 +51,15 @@ from supplypulse.dashboard.sessions import DatabaseSessionInterface
 from supplypulse.formatting import JARGON_MAP, fmt_date, inr, inr_short
 
 API = os.getenv("API_BASE_URL", "http://localhost:8000").rstrip("/")
+_LOCAL_ASGI_CLIENT = None
+
+
+def set_local_asgi_app(asgi_app) -> None:
+    """Attach an in-process FastAPI ASGI app for single-function serverless hosts (Vercel)."""
+    global _LOCAL_ASGI_CLIENT
+    from starlette.testclient import TestClient
+
+    _LOCAL_ASGI_CLIENT = TestClient(asgi_app)
 LEVEL_COLOR = {"low": "#2e9e5b", "medium": "#e0a21a", "high": "#e0602a", "critical": "#b3202a"}
 LEVEL_BADGE = {"low": "LOW ✓", "medium": "MEDIUM ◆", "high": "HIGH ▲", "critical": "CRITICAL ⛔"}
 FONT = "'Segoe UI', system-ui, sans-serif"
@@ -135,6 +144,13 @@ def _has_perm(user_prof: dict | None, perm: str) -> bool:
     return perm in (user_prof.get("permissions") or [])
 
 
+def _dispatch_api(method: str, path: str, **kw):
+    if _LOCAL_ASGI_CLIENT is not None and API == "asgi://local":
+        kw.pop("timeout", None)
+        return _LOCAL_ASGI_CLIENT.request(method, path, **kw)
+    return requests.request(method, API + path, **kw)
+
+
 def api(path: str, method: str = "get", token_override: str | None = None, **kw):
     """Call FastAPI using ONLY the authenticated employee's bearer token (no shared global fallback)."""
     tok = token_override if token_override is not None else _get_session_token()
@@ -142,7 +158,7 @@ def api(path: str, method: str = "get", token_override: str | None = None, **kw)
     if tok:
         headers["Authorization"] = f"Bearer {tok}"
     try:
-        r = requests.request(method, API + path, headers=headers, timeout=60, **kw)
+        r = _dispatch_api(method, path, headers=headers, timeout=60, **kw)
         if r.status_code >= 400:
             try:
                 detail = r.json().get("detail", r.text[:160])
@@ -157,7 +173,7 @@ def api(path: str, method: str = "get", token_override: str | None = None, **kw)
 def api_public(path: str, method: str = "post", **kw):
     """Call unauthenticated public FastAPI onboarding/auth endpoints."""
     try:
-        r = requests.request(method, API + path, timeout=30, **kw)
+        r = _dispatch_api(method, path, timeout=30, **kw)
         if r.status_code >= 400:
             try:
                 detail = r.json().get("detail", r.text[:160])
@@ -1217,6 +1233,8 @@ def _expected_public_origin() -> str:
     explicit = os.getenv("PUBLIC_BASE_URL")
     if explicit:
         return explicit.rstrip("/")
+    if os.getenv("VERCEL") == "1" and request.host:
+        return f"https://{request.host}".rstrip("/")
     render_url = os.getenv("RENDER_EXTERNAL_URL")
     if render_url:
         return render_url.rstrip("/")

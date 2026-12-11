@@ -10,7 +10,6 @@ from pathlib import Path
 
 import numpy as np
 import pandas as pd
-from sklearn.metrics import average_precision_score, brier_score_loss, roc_auc_score
 
 from supplypulse.db import get_connection
 from supplypulse.ingestion.common import REPO_ROOT
@@ -152,6 +151,8 @@ def clf_metrics(y, p, top_frac: float = 0.05) -> dict:
     out = dict(n=int(len(y)), prevalence=round(float(y.mean()), 4))
     if y.min() == y.max():
         return out
+    from sklearn.metrics import average_precision_score, brier_score_loss, roc_auc_score
+
     out["roc_auc"] = round(float(roc_auc_score(y, p)), 4)
     out["pr_auc"] = round(float(average_precision_score(y, p)), 4)
     k = max(1, int(len(y) * top_frac))
