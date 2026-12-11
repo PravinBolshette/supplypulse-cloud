@@ -12,6 +12,7 @@ if str(SRC) not in sys.path:
 
 os.environ["API_BASE_URL"] = "asgi://local"
 os.environ.setdefault("ENVIRONMENT", "demo")
+os.environ.setdefault("MODEL_OUTPUT_DIR", "/tmp/supplypulse_models")
 
 from starlette.middleware.wsgi import WSGIMiddleware  # noqa: E402
 
