@@ -1494,8 +1494,14 @@ app.clientside_callback(
 )
 
 
-@app.callback(Output("top-banner-container", "children"), Input("banner-interval", "n_intervals"))
+@app.callback(
+    Output("top-banner-container", "children"),
+    Input("banner-interval", "n_intervals"),
+    prevent_initial_call=True,
+)
 def update_banner_periodically(n):
+    if not n:
+        return no_update
     return build_topbar_badges()
 
 

@@ -4,6 +4,7 @@ from __future__ import annotations
 import argparse
 import logging
 import os
+import threading
 from pathlib import Path
 
 try:
@@ -20,6 +21,8 @@ from supplypulse.config import get_settings
 
 log = logging.getLogger("supplypulse.db")
 SQL_DIR = Path(__file__).resolve().parents[2] / "sql"
+_ENGINE_LOCK = threading.Lock()
+_ENGINE_CACHE: dict[tuple[str, str, str, int], Engine] = {}
 
 
 def _pg_connect_args(s) -> dict:
@@ -35,12 +38,34 @@ def _pg_connect_args(s) -> dict:
 
 def get_engine() -> Engine:
     s = get_settings()
-    connect_args = _pg_connect_args(s) if s.database_url.drivername.startswith("postgres") else {}
-    return create_engine(s.database_url, pool_pre_ping=True, connect_args=connect_args)
+    is_pg = s.database_url.drivername.startswith("postgres")
+    connect_args = _pg_connect_args(s) if is_pg else {}
+    key = (
+        s.database_url.render_as_string(hide_password=False),
+        str(connect_args.get("sslmode", "")),
+        str(connect_args.get("connect_timeout", "")),
+        os.getpid(),
+    )
+    with _ENGINE_LOCK:
+        eng = _ENGINE_CACHE.get(key)
+        if eng is None:
+            pool_kw = {"pool_size": 5, "max_overflow": 10, "pool_recycle": 300} if is_pg else {}
+            eng = create_engine(s.database_url, pool_pre_ping=True, connect_args=connect_args, **pool_kw)
+            _ENGINE_CACHE[key] = eng
+        return eng
 
 
 def get_connection():
     s = get_settings()
+    is_pg = s.database_url.drivername.startswith("postgres")
+    connect_mod = getattr(getattr(psycopg2, "connect", None), "__module__", "")
+    if (
+        is_pg
+        and psycopg2 is not None
+        and connect_mod.startswith("psycopg")
+        and not os.getenv("PYTEST_CURRENT_TEST")
+    ):
+        return get_engine().raw_connection()
     extra = _pg_connect_args(s)
     return psycopg2.connect(
         host=s.postgres_host, port=s.postgres_port, user=s.postgres_user,

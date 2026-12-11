@@ -5,6 +5,8 @@ import hashlib
 import logging
 import os
 import secrets
+import threading
+import time
 from datetime import datetime, timedelta, timezone
 from email.message import EmailMessage
 from typing import Any
@@ -16,6 +18,12 @@ from supplypulse.db import get_connection
 from supplypulse.mail import send_message
 
 log = logging.getLogger("supplypulse.users_db")
+
+_CACHE_LOCK = threading.Lock()
+_AUTH_TABLES_READY: set[tuple[str, int]] = set()
+_DEMO_SEED_CHECKED: set[tuple[str, int]] = set()
+_SESSION_ACTIVE_CACHE: dict[str, tuple[float, bool]] = {}
+_SESSION_CACHE_TTL_SECONDS = 5.0
 
 VALID_EMPLOYEE_ROLES = ("viewer", "planner", "manager", "admin")
 VALID_REQUEST_ROLES = ("viewer", "planner", "manager")
@@ -60,8 +68,14 @@ def _hash_token(raw_token: str) -> str:
 
 def ensure_auth_tables() -> None:
     """Create identity, access-request, and session tables idempotently if absent."""
-    if get_settings().environment == "production":
+    s = get_settings()
+    if s.environment == "production":
         return  # Schema changes belong to the deployment migration job.
+    cache_key = (f"{s.postgres_host}:{s.postgres_port}/{s.postgres_db}", os.getpid())
+    if not os.getenv("PYTEST_CURRENT_TEST"):
+        with _CACHE_LOCK:
+            if cache_key in _AUTH_TABLES_READY:
+                return
     conn = get_connection()
     try:
         with conn.cursor() as cur:
@@ -114,14 +128,23 @@ def ensure_auth_tables() -> None:
                 );
             """)
         conn.commit()
+        if not os.getenv("PYTEST_CURRENT_TEST"):
+            with _CACHE_LOCK:
+                _AUTH_TABLES_READY.add(cache_key)
     finally:
         conn.close()
 
 
 def seed_demo_employees_if_dev() -> None:
     """Seed standard demo employees in non-production when dwh.users has no records."""
-    if get_settings().environment == "production":
+    s = get_settings()
+    if s.environment == "production":
         return
+    cache_key = (f"{s.postgres_host}:{s.postgres_port}/{s.postgres_db}", os.getpid())
+    if not os.getenv("PYTEST_CURRENT_TEST"):
+        with _CACHE_LOCK:
+            if cache_key in _DEMO_SEED_CHECKED:
+                return
     try:
         ensure_auth_tables()
         conn = get_connection()
@@ -130,6 +153,9 @@ def seed_demo_employees_if_dev() -> None:
                 cur.execute("SELECT count(*) FROM dwh.users")
                 cnt = int(cur.fetchone()[0])
                 if cnt > 0:
+                    if not os.getenv("PYTEST_CURRENT_TEST"):
+                        with _CACHE_LOCK:
+                            _DEMO_SEED_CHECKED.add(cache_key)
                     return
                 for uname, email, full_name, dept, role, raw_pw in DEMO_EMPLOYEE_ACCOUNTS:
                     pw_hash = hash_password(raw_pw)
@@ -143,6 +169,9 @@ def seed_demo_employees_if_dev() -> None:
                         (uname, email.lower(), full_name, "SupplyPulse Enterprise", dept, role, pw_hash),
                     )
             conn.commit()
+            if not os.getenv("PYTEST_CURRENT_TEST"):
+                with _CACHE_LOCK:
+                    _DEMO_SEED_CHECKED.add(cache_key)
             log.info("Seeded %d non-production demo employees into dwh.users", len(DEMO_EMPLOYEE_ACCOUNTS))
         finally:
             conn.close()
@@ -223,6 +252,8 @@ class SessionStoreUnavailable(RuntimeError):
 def revoke_session(session_id: str) -> None:
     if not session_id:
         return
+    with _CACHE_LOCK:
+        _SESSION_ACTIVE_CACHE.pop(session_id, None)
     try:
         conn = get_connection()
         try:
@@ -240,6 +271,13 @@ def is_session_active(session_id: str) -> bool:
     """Deny missing, revoked, expired, disabled or role-stale sessions."""
     if not session_id:
         return False
+    use_cache = not os.getenv("PYTEST_CURRENT_TEST")
+    if use_cache:
+        now = time.monotonic()
+        with _CACHE_LOCK:
+            cached = _SESSION_ACTIVE_CACHE.get(session_id)
+            if cached and (now - cached[0]) < _SESSION_CACHE_TTL_SECONDS:
+                return cached[1]
     try:
         conn = get_connection()
         try:
@@ -253,9 +291,16 @@ def is_session_active(session_id: str) -> bool:
                 if not row:
                     return False
                 revoked, expiry, uid, state, current_role, session_role = row
-                return (revoked is None and expiry is not None
-                        and _utc(expiry) > datetime.now(timezone.utc)
-                        and (uid is None or (state == "active" and current_role == session_role)))
+                active = (
+                    revoked is None
+                    and expiry is not None
+                    and _utc(expiry) > datetime.now(timezone.utc)
+                    and (uid is None or (state == "active" and current_role == session_role))
+                )
+                if use_cache and active:
+                    with _CACHE_LOCK:
+                        _SESSION_ACTIVE_CACHE[session_id] = (time.monotonic(), True)
+                return active
         finally:
             conn.close()
     except Exception as exc:
