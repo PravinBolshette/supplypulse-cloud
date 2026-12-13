@@ -116,7 +116,27 @@ Supplier and shipment decisions are independent. Every 14 simulated days after d
 - The supplier target needs two or more arrivals in the following 14 days. At least 40% must be ten or more days late for a positive label. The worker leaves a 14-day gap before the 14-day test period.
 - The shipment target is a delay of at least three days. The worker uses one first-scored observation per completed shipment, excludes changed schedules and allows 30 days for outcomes before comparing a 28-day window. Training journeys must have ended before the test period. Shipments still open at evaluation are excluded. Long journeys can therefore be underrepresented.
 
-### Repeat the checks
+### Extend public history
+
+Run this optional import in the configured continuous workspace with internet access. It sends synthetic location coordinates and maritime identifiers to public providers. It runs separately from the normal refresh schedule.
+
+```powershell
+docker compose exec -T integrations python scripts/backfill_public.py
+```
+
+It requests up to 90 days of weather and PortWatch activity and 120 monthly readings for supply pressure and each commodity. World Bank LPI stays on its existing survey schedule. The news feed only provides recent headlines. The script reports inserted versions per source and exits with an error if any source fails. Rerun after a provider recovers. A successful repeat adds zero rows for unchanged observations. A provider can return fewer days than requested.
+
+In **Data Health → Public observation history**, check the date range and observations for each source. A correction to the same entity and date adds a revision. The first download time is retained. Historical imports leave the live feed, operating date and scores unchanged.
+
+## Check supplier selection
+
+```powershell
+docker compose exec -T integrations python scripts/validate_supplier_selection.py
+```
+
+This controlled exercise generates 260 days of delivery history for 61 synthetic suppliers using seed 37. It compares the packaged predictor with a trained candidate, applies a future effective date and checks a forced rollback. It discards the database transaction at the end. Use the [verification record](KAFKA_TESTING.md) to interpret the output.
+
+## Repeat the checks
 
 Use a fresh dedicated practice workspace. Set `STREAM_COUNT=0`, run the connected services and start the simulator. Leave the file drop empty and avoid editing inventory during the run. Pause after the desired period. Wait for zero lag, the last sales batch and the briefing. The first argument below is the **first simulated day included**. Change it for an existing workspace.
 

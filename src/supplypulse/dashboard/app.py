@@ -2044,6 +2044,13 @@ def refresh_scenario(n, version, *values):
 
 def run_interactive_simulation(n, scope, sup, region, crit, comp, delay, out, dem, exp, bridge, bl, buf, warehouse=None):
     started = monotonic()
+    for label, value, lower, upper in [
+        ("Delay", delay, 0, 90), ("Outage", out, 0, 90), ("Demand change (%)", dem, -80, 300),
+        ("Expedite", exp, 0, 60), ("Bridging order", bridge, 0, 60),
+        ("Bridge lead time", bl, 1, 60), ("Extra buffer", buf, 0, 60),
+    ]:
+        if value is None or not lower <= value <= upper:
+            return html.P(f"{label} must be between {lower} and {upper}.", role="alert")
     reg_val = region if scope == "region" and region else ("ALL" if scope == "region" else None)
     body = dict(
         scope=scope or "supplier",

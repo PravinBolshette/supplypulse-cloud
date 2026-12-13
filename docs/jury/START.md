@@ -110,6 +110,17 @@ Open **Alerts**, choose **Order · shadow**, and select **PO009861**. On 31 Octo
 
 Select an investigation outcome, enter a review note and save it. Refresh the case and open **Decision history**. Rerunning the command returns `already recorded` and preserves the case and its review. The result uses the compact synthetic fixture. [Later-period evaluation](../ORDER_WARNINGS.md) · [Warehouse pilot procedure](../WAREHOUSE_ERP_PILOT.md)
 
+## Present the continuous version
+
+Use the [connected setup](../../CONTINUOUS.md) in its own workspace. The six-component case above is a repeatable snapshot. The expanded workspace starts with all 61 suppliers and nine warehouses. Dates, open cases and scores change as the simulated factory advances. Use the [PowerPoint](SupplyPulse_Jury.pptx) or [PDF](SupplyPulse_Jury.pdf) alongside these steps.
+
+1. On **Overview**, note the operating day. Select a warehouse, open a component alert and compare its original score with the current one.
+2. In **Inventory & Demand**, show the stock balance and an open purchase order. In a disposable practice copy, record a partial receipt. Wait for recalculation and check the new balance, remaining order and current score. A small delivery may leave the component at high risk.
+3. Open **Alerts & Actions** in separate planner and manager sessions. Submit a proposal, return it with a reason, revise it and approve it. Approval does not add units to inventory.
+4. On **Data Health**, show the earliest and latest public dates and distinguish the number of observations from later revisions. Compare the public dates with the simulated day.
+5. In **Model Validation**, identify the version currently serving each task. Explain why the supplier model stayed unchanged when no recent disruption occurred. Slide 16 uses a separate controlled experiment.
+6. Use slide 17 to explain the local recovery and load tests. The 125 days were simulated. No long-duration availability result is claimed.
+
 ## Offline presentation assets
 
 Play the [56-second valve walkthrough](Valve_Walkthrough.mp4) for a recording of the actual dashboard screens. It covers daily scores, the alert, public Suez evidence, timely and late backups, the planner's review and the Olist seller comparison. The [historical C246 walkthrough](SupplyPulse_Walkthrough.mp4), [action table](screens/05-actions.png) and [decision-history screenshot](screens/09-decision.png) accompany the archived financial example on slide 14.

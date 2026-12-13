@@ -39,7 +39,7 @@ def fetch(url, **params):
     return response
 
 
-def weather(locations, today):
+def weather(locations, today, days=30):
     rows = []
     for start in range(0, len(locations), 20):
         group = locations[start : start + 20]
@@ -48,7 +48,7 @@ def weather(locations, today):
             latitude=",".join(str(round(r.lat, 2)) for r in group),
             longitude=",".join(str(round(r.lon, 2)) for r in group),
             daily="temperature_2m_mean,precipitation_sum,wind_speed_10m_max",
-            past_days=30,
+            past_days=days,
             forecast_days=1,
         ).json()
         for r, item in zip(group, payload if isinstance(payload, list) else [payload], strict=True):
@@ -90,7 +90,9 @@ def ports(ids, choke, days=1):
             where=clause,
             outFields="portid,date," + field,
             orderByFields="date DESC,portid ASC",
-            resultRecordCount=len(group) * 112,
+            # Each 90-day baseline uses shifted seven-day averages. Keep the same
+            # 102 preceding observations even at the start of a longer archive.
+            resultRecordCount=len(group) * (days + 102),
             returnGeometry="false",
             f="json",
         ).json()
@@ -124,15 +126,15 @@ def indicators(countries):
     ]
 
 
-def pressure():
+def pressure(months=24):
     frame = parse_gscpi(pd.read_excel(io.BytesIO(fetch(FED).content), sheet_name="GSCPI Monthly Data", header=None))
     return [
         dict(day=str(row.record_date), country="WLD", code="GSCPI", value=float(row.value))
-        for row in frame.sort_values("record_date").tail(24).itertuples()
+        for row in frame.sort_values("record_date").tail(months).itertuples()
     ]
 
 
-def commodities():
+def commodities(months=24):
     page = fetch("https://www.worldbank.org/en/research/commodity-markets").text
     found = re.search(r"https://thedocs\.worldbank\.org/en/doc/[a-zA-Z0-9-]+/related/CMO-Historical-Data-Monthly\.xlsx", page)
     df = pd.read_excel(io.BytesIO(fetch(found.group() if found else PINK).content), sheet_name="Monthly Prices", header=4)
@@ -143,7 +145,7 @@ def commodities():
         ("Crude oil, Brent", "COMM_CRUDE_OIL", "Plastics and Chemicals"),
     ]:
         series = pd.to_numeric(df[name], errors="coerce").dropna()
-        for i in range(max(1, len(series) - 24), len(series)):
+        for i in range(max(1, len(series) - months), len(series)):
             stamp = datetime.strptime(str(df.iloc[series.index[i], 0]), "%YM%m")
             rows.append(
                 dict(
@@ -193,7 +195,9 @@ def latest(rows):
     return list(values.values())
 
 
-def refresh(engine, force=False):
+def refresh(engine, force=False, *, archive_only=False):
+    """Archive an extended window on request without publishing it to the live feed."""
+    days, months = (90, 120) if archive_only else (30, 24)
     today = datetime.now(timezone.utc).date()
     with engine.connect() as conn:
         # Public lookups only use the coordinates of this synthetic workspace.
@@ -216,14 +220,19 @@ def refresh(engine, force=False):
             )
         )
     tasks = {
-        "Weather": lambda: weather(locations, today),
-        "PortWatch ports": lambda: ports(ids, False, 30),
-        "PortWatch chokepoints": lambda: ports(ids, True, 30),
+        "Weather": lambda: weather(locations, today, days),
+        "PortWatch ports": lambda: ports(ids, False, days),
+        "PortWatch chokepoints": lambda: ports(ids, True, days),
         "World Bank LPI": lambda: indicators(countries),
-        "NY Fed GSCPI": pressure,
-        "Commodity prices": commodities,
+        "NY Fed GSCPI": lambda: pressure(months),
+        "Commodity prices": lambda: commodities(months),
         "News": headlines,
     }
+
+    if archive_only:
+        # LPI already returns the available survey rounds. News is a recent RSS feed.
+        for name in ("News", "World Bank LPI"):
+            del tasks[name]
 
     def update(name):
         try:
@@ -235,12 +244,14 @@ def refresh(engine, force=False):
             status = "stale" if (today - observed).days > LIMITS[name] else "ready"
             payload = json.dumps(rows, allow_nan=False)
             with engine.begin() as c:
-                c.execute(
+                inserted = c.execute(
                     text("""INSERT INTO serving.public_history(name,observed,first_seen,item)
                     SELECT :name,(r->>'day')::date,now(),r FROM jsonb_array_elements(CAST(:records AS jsonb)) r
                     ON CONFLICT DO NOTHING"""),
                     dict(name=name, records=json.dumps(history, allow_nan=False)),
                 )
+                if archive_only:
+                    return name, "archived", inserted.rowcount
                 c.execute(
                     text("""INSERT INTO serving.live_sources(name,succeeded_at,observed,eligible,status,records)
                     VALUES (:name,now(),:observed,:today,:status,CAST(:data AS jsonb))
@@ -257,6 +268,8 @@ def refresh(engine, force=False):
             reason = type(exc).__name__ + (
                 " " + str(exc.response.status_code) if getattr(exc, "response", None) is not None else ""
             )
+            if archive_only:
+                return name, reason, 0
             with engine.begin() as c:
                 c.execute(
                     text("""INSERT INTO serving.live_sources(name,status,reason) VALUES (:n,'error',:r)
@@ -266,7 +279,7 @@ def refresh(engine, force=False):
             return name, reason, 0
 
     with ThreadPoolExecutor(4) as pool:
-        return list(pool.map(update, [n for n in tasks if force or n not in recent]))
+        return list(pool.map(update, [n for n in tasks if archive_only or force or n not in recent]))
 
 
 def apply_available(conn, day):

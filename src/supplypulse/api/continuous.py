@@ -98,7 +98,9 @@ def router(engine, require):
                 imports=rows(
                     "SELECT filename,kind,status,note,checked_at FROM serving.live_imports ORDER BY checked_at DESC LIMIT 20"
                 ),
-                history=rows("""SELECT name,min(observed) first_day,max(observed) last_day,count(*) observations
+                history=rows("""SELECT name,min(observed) first_day,max(observed) last_day,
+                                count(DISTINCT (observed,item->>'kind',item->>'id',item->>'country',item->>'code')) observations,
+                                count(*) versions
                                 FROM serving.public_history GROUP BY name ORDER BY name"""),
                 delays=rows("""SELECT DISTINCT ON(task) task,as_of_date,effective_from,result-'artifact' AS result
                                FROM serving.delay_evaluations ORDER BY task,as_of_date DESC"""),

@@ -12,6 +12,10 @@ Imagine a warehouse with **16 valves left**. It uses **10 a day**, and a deliver
 
 [Start the connected workspace](CONTINUOUS.md) to try a moving operating date, an independent simulated ERP client, CSV and Excel imports, authenticated updates, optional public feeds, automatic dashboard refresh and model checks. The warehouse activity is synthetic. Public observations have their own real publication dates. Use a separate practice database to keep the original case unchanged.
 
+- [Import older public observations](CONTINUOUS.md#extend-public-history) and see how Data Health counts revisions.
+- [Test supplier model selection](CONTINUOUS.md#check-supplier-selection) without changing the installed model.
+- [Read the verification results](KAFKA_TESTING.md#extended-checks-on-13-december-2026) for all four roles, recovery and model selection.
+
 ## Optional Kafka exercise
 
 **[Run the simulated factory](KAFKA_SETUP.md#simulated-factory)** to move beyond the fixed 31 October 2026 snapshot. Each message advances all warehouses by one day. Demand consumes stock, low inventory triggers purchase orders, and shipments arrive on time or late. Watch the date, risk scores, alerts and exposure change on Overview. Open Data Health to see each day's stock movements. This mode uses synthetic records in a separate database. It does not connect to a company's live systems.

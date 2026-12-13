@@ -24,6 +24,20 @@ const roles=['admin','manager','planner','viewer'];
       await page.locator('#btn-login-submit').click();
       await page.locator('.ov-queue').waitFor();
       await page.locator('#live-notifications span').first().waitFor();
+      await page.getByText('Inspect earlier stock and risk scores',{exact:true}).click();
+      const history=page.locator('#history-result');
+      await page.fill('#history-date','2026-02-31');
+      await page.click('#history-go');
+      await history.getByText(/Enter a date/).waitFor();
+      await page.fill('#history-date','2026-10-31');
+      await page.fill('#history-warehouse','W999');
+      await page.click('#history-go');
+      await history.getByText(/No stored scores/).waitFor();
+      await page.fill('#history-warehouse','W01');
+      await page.click('#history-go');
+      await history.getByText('W01',{exact:true}).first().waitFor();
+      assert.doesNotMatch(await history.innerText(),/W02/);
+      await page.getByText('Inspect earlier stock and risk scores',{exact:true}).click();
       const links=await page.locator('.desktop-nav a').evaluateAll(els=>els.map(e=>[e.innerText,e.pathname]));
       assert.equal(links.length, {admin:13,manager:11,planner:11,viewer:9}[role]);
       results[role]={pages:[]};
@@ -34,6 +48,19 @@ const roles=['admin','manager','planner','viewer'];
         await page.waitForFunction(()=>document.querySelector('main')?.innerText.trim().length>15);
         assert.doesNotMatch(await page.locator('main').innerText(),/403 Forbidden|API not reachable|Internal Server Error/i);
         results[role].pages.push(name);
+        if(destination==='/app/scenarios'){
+          for(const [id,val,msg] of [['delay','91','Delay'],['dem','-81','Demand change'],['bl','0','Bridge lead time']]){
+            const field=page.locator('#sc-'+id);
+            const prev=await field.inputValue();
+            await field.fill(val);
+            await page.click('#btn-sim');
+            await page.locator('#sc-result [role=alert]').filter({hasText:msg+' '}).waitFor();
+            await field.fill(prev);
+          }
+          await page.click('#btn-sim');
+          await page.locator('#sc-result').getByText('30-day scenario comparison').waitFor();
+          results[role].simulationRetry=true;
+        }
         if(destination==='/app/monitoring'){
           await page.getByText(/Simulation monitoring/).first().waitFor();
           await page.getByText(/Supplier model in use/).first().waitFor();

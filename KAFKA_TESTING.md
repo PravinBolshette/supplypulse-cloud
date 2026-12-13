@@ -15,6 +15,29 @@ Use [continuous mode](CONTINUOUS.md) on a separate restored database. The same r
 3. Repeat an authenticated sales request using the same reference. Check that demand increased just once. Try a different quantity with the same reference, a stale date, a negative amount and a second unknown stockpoint in a batch. Check the balance again. A viewer must not be able to submit sales.
 4. Compare Data Health observation dates and eligibility against the simulation calendar. A later real-world download must not enter an earlier simulated day. Inspect the latest candidate in Model Validation after sufficient simulated days and complete outcomes.
 
+### Extended checks on 13 December 2026
+
+These checks used a restored continuous workspace and a separate PostgreSQL regression database. The role check used the continuous dashboard with the operating day held steady. See the earlier cross-session run below for changing dates.
+
+| Check | Result |
+| --- | --- |
+| Regression | 422 tests passed with 56 warnings in 168.70 seconds. Line coverage reached 68.17% against the 55% project threshold. Ruff passed. Thirty new tests cover input boundaries, imports, monitoring, data history, event replay and reconciliation. |
+| Browser | All 44 permitted combinations passed in headless Chrome. Each account tried an invalid date, an unknown warehouse and a valid W01 history lookup. The three roles with Scenario Lab access rejected excessive delay, excessive demand reduction and zero bridge lead time, then successfully ran a valid comparison. Three downloads contained all three expected tables. The admin briefing completed and remained visible after reload. |
+| Public observations | The extended import returned 6,300 weather records for 70 locations, 900 port records and 540 chokepoint records. The monthly series contained 120 pressure readings and 360 commodity prices. The unchanged retry inserted zero records across all five sources. LPI retained 77 survey observations. News remains limited to recent downloads. |
+| Revisions | Earlier imports used different baseline windows. The test archive retained 261 additional versions for ports and 215 for chokepoints. Data Health counts each source, date and entity once and reports additional versions separately. A second Chrome pass matched the five extended sources and their revision counts against PostgreSQL for all four roles. The PortWatch calculation requests 102 preceding readings to support the full shifted baseline for both import lengths. |
+| Supplier test | The controlled experiment below activated the selected predictor on its effective day, verified a forced return to the packaged predictor and discarded both changes. No stress-test version remained in the selection table. |
+
+#### Supplier stress experiment
+
+Run the [supplier selection check](CONTINUOUS.md#check-supplier-selection) in the continuous workspace. The script uses seed 37 and 260 simulated days for 61 suppliers. On a given day a supplier can enter or leave a period of poor performance. The probability of a severe delay per receipt is 69% during those periods and 4% otherwise. The feature builder uses observed deliveries through the score date. The outcome looks ahead 14 days and requires at least two arrivals. Non-delivery factors remain constant. The candidate used 9,045 training rows through 2 June 2025.
+
+| Period | Supplier-days | Severe disruption outcomes | Packaged Brier error | Selected Brier error |
+| --- | ---: | ---: | ---: | ---: |
+| Selection from 17 to 30 June | 831 | 241 | 0.25472 | 0.18429 |
+| Later check from 16 July | 2,995 | 735 | 0.21306 | 0.15830 |
+
+A lower Brier error means that the probabilities were closer to the observed outcomes. These overlapping supplier-days come from generated stress periods. They test selection logic and provide no evidence of performance on an employer's orders. The separate factory comparison with zero positives retained its packaged supplier model.
+
 ### Recovery and connected workflow checks on 13 December 2026
 
 All tests used synthetic data. The shared PostgreSQL service remained online. A separate PostgreSQL 15 instance received a custom-format dump of the paused factory with 22,508 daily inventory rows. All 78 application table counts and sorted row hashes matched. All 17 sequence values matched. This was a single-database logical restore with the same local owner. Cluster roles, host files and Kafka storage need separate recovery procedures.
@@ -33,7 +56,7 @@ All tests used synthetic data. The shared PostgreSQL service remained online. A 
 | Warehouse files | A stale inventory date blocked saving. A valid balance change reached a separate viewer session. Resubmitting the same file updated zero rows. |
 | Shipment consistency | Before the date filter fix, 171 of 184 shipment details showed earlier scores. The repeated comparison matched all 184, and an already delivered shipment no longer returned a live risk score. All 61 supplier scores and 64 inventory and forecast checks passed across nine warehouses. |
 | Local regression | 392 tests passed, 56 warnings and 66.83% line coverage. A separate 42-test notification and action suite reached 88.44%. The shipment date regression passed again after the final fix. |
-| Wall-clock reliability | A separate 145-event run started on the corrected receipt code with a 600-second interval and one-minute probes. The full 24-hour result was pending when this record was written. |
+| Wall-clock reliability | A separate 145-event run started on the corrected receipt code with a 600-second interval and one-minute probes. The run stopped after about 46 minutes and 47 probes. This is an incomplete run. The long-duration test was excluded from the follow-up. |
 
 To repeat the backup test, pause all writers and wait for pending sales, jobs and Kafka lag to clear. Use `pg_dump -Fc` on the source database. Restore with `pg_restore --exit-on-error --no-owner --no-acl` into a newly created empty private test database. Compare row counts, row hashes, sequence values and operating dates before starting any services. Run outage checks only against that private instance. Do not check in dumps, passwords, logs or account exports.
 

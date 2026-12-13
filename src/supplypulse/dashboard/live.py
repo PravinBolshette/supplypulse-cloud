@@ -149,8 +149,8 @@ def health(api, training=False):
             html.P("Weather coordinates missing for " + missing) if missing else None,
             html.Details([html.Summary("Recent public headlines"), html.Ul(links)]) if links else None,
             html.H3("Public observation history"),
-            planning.grid(["Source", "Earliest", "Latest", "Archived observations"],
-                          [[r["name"], r["first_day"], r["last_day"], r["observations"]]
+            planning.grid(["Source", "Earliest", "Latest", "Archived observations", "Revisions"],
+                          [[r["name"], r["first_day"], r["last_day"], r["observations"], r.get("versions", r["observations"]) - r["observations"]]
                            for r in data.get("history", [])]) if data.get("history") else html.P("Awaiting first download."),
             html.H3("Automatic file imports and ERP sales"),
             planning.grid(

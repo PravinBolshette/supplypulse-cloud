@@ -1,6 +1,56 @@
 # Synthetic streaming architecture
 
-## Explain it in a viva
+## Continuous factory
+
+The producer sends one operating day to a topic for the practice database. This path uses a different event contract from the four individual snapshot topics shown below. The simulated ERP client submits sales through FastAPI with a unique daily reference.
+
+```mermaid
+sequenceDiagram
+    participant F as Factory producer
+    participant K as Kafka
+    participant C as Consumer
+    participant D as PostgreSQL
+    participant A as API and workers
+    participant U as Dashboard
+    F->>K: Send the current date and deterministic event ID
+    K->>C: Deliver a day event
+    C->>D: Open transaction and claim event ID
+    alt Event already committed
+        D-->>C: Duplicate, leave balances unchanged
+    else Next valid day
+        C->>D: Post receipts, consumption and replenishment
+        C->>D: Apply eligible public data and calculate scores
+        C->>D: Commit results and processed event together
+    end
+    C->>K: Acknowledge after success
+    A->>D: Apply any pending sales once and refresh the briefing
+    U->>A: Poll for committed changes
+    A-->>U: Return current values and original evidence
+```
+
+If the database is unavailable, the consumer cannot commit the change. A retry after recovery can apply the pending event. A replay after a successful commit sees the existing identifier. When sales are requested, the next day waits for that batch. A pending delivery refresh also prevents advancement.
+
+### How a model reaches scoring
+
+```mermaid
+flowchart TD
+    Outcomes[Completed outcomes only] --> Split[Separate training and later evaluation periods]
+    Split --> Enough{Enough positive and negative cases?}
+    Enough -->|No| Keep[Keep active version]
+    Enough -->|Yes| Compare[Compare Brier error on the same later records]
+    Compare --> Better{Candidate beats both by at least 0.001?}
+    Better -->|Yes| Promote[Select candidate]
+    Better -->|No| Restore{Packaged model beats active by at least 0.001?}
+    Restore -->|No| Keep
+    Restore -->|Yes| Rollback[Select packaged model]
+    Promote --> Next[Activate on the next operating day]
+    Rollback --> Next
+    Next --> Record[Store the model version with each score]
+```
+
+The three tasks are stockout, supplier disruption and shipment delay. A model switch leaves historical scores intact. See the [test record](KAFKA_TESTING.md) for the difference between a controlled supplier test and the retained model in the factory.
+
+## Individual events in snapshot mode
 
 Imagine a warehouse counts a part and finds an empty shelf. Our simulator sends a message with the actual part and warehouse codes from the practice dataset. Kafka holds the message until the consumer reads it. The consumer updates the stock count, asks the existing model to estimate shortage risk and checks the same alert rules a planner normally uses. PostgreSQL saves the results. FastAPI lets the dashboard read them. If two messages are copies of the same event, the second copy cannot apply the change again.
 
