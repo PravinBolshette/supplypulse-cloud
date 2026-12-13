@@ -388,11 +388,23 @@ def test_unrelated_shipment_id_preserved_through_scoring_and_api(db_ready, monke
         assert matched[0]["order_id"] == "PO-10482"
         assert all(row["shipment_id"] != "SH-10482" for row in items)
 
+        # A rolling factory keeps previous scores even after a shipment arrives.
+        with conn.cursor() as cur:
+            cur.execute("""INSERT INTO serving.risk_scores_shipment(shipment_id,as_of_date,score,level,delay_prob)
+                         SELECT shipment_id,as_of_date-1,CASE WHEN score>50 THEN 1 ELSE 99 END,'medium',0.5
+                         FROM serving.risk_scores_shipment WHERE shipment_id='SHIP-7781'""")
+        conn.commit()
         r_one = client.get("/v1/shipments/SHIP-7781/risk")
         assert r_one.status_code == 200
         body = r_one.json()
         assert body["shipment_id"] == "SHIP-7781"
         assert body["order_id"] == "PO-10482"
+        assert body["score"] == matched[0]["score"]
+        assert body["as_of_date"] == matched[0]["as_of_date"]
+        with conn.cursor() as cur:
+            cur.execute("UPDATE dwh.fact_shipments SET actual_arrival=%s WHERE shipment_id='SHIP-7781'", (as_of,))
+        conn.commit()
+        assert client.get("/v1/shipments/SHIP-7781/risk").status_code == 404
     finally:
         with conn.cursor() as cur:
             cur.execute("DELETE FROM serving.risk_scores_shipment WHERE shipment_id IN ('SHIP-7781', 'SH-10482')")

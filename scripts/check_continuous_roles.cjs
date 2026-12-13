@@ -34,6 +34,10 @@ const roles=['admin','manager','planner','viewer'];
         await page.waitForFunction(()=>document.querySelector('main')?.innerText.trim().length>15);
         assert.doesNotMatch(await page.locator('main').innerText(),/403 Forbidden|API not reachable|Internal Server Error/i);
         results[role].pages.push(name);
+        if(destination==='/app/monitoring'){
+          await page.getByText(/Simulation monitoring/).first().waitFor();
+          await page.getByText(/Supplier model in use/).first().waitFor();
+        }
         if(destination==='/app/monitoring' && process.env.REHEARSAL_ARCHIVE==='1'){
           await page.getByText(/PortWatch replay from the evaluation saved on/).waitFor();
           await page.getByText(/1,742 sellers evaluated/).waitFor();

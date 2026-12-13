@@ -1405,7 +1405,7 @@ def component_forecast(component_id: str, history_days: int = 90, auth_user: Use
 def in_transit(min_score: float = 0, limit: int = Query(100, ge=1, le=1000),
                page: int = Query(1, ge=1), component_id: str | None = None, warehouse_id: str | None = None,
                order_id: str | None = None, auth_user: UserContext = Depends(require_permission("shipments.read"))):
-    date = latest("serving.risk_scores_shipment")
+    date = latest("dwh.fact_inventory_daily", "date")
     base = """ FROM serving.risk_scores_shipment r JOIN dwh.fact_shipments s USING (shipment_id)
               JOIN dwh.fact_orders o USING (order_id)
               LEFT JOIN dwh.dim_component c USING(component_id)
@@ -1432,11 +1432,12 @@ def in_transit(min_score: float = 0, limit: int = Query(100, ge=1, le=1000),
 @v1_router.get("/shipments/{shipment_id}/risk")
 def shipment_risk(shipment_id: str, auth_user: UserContext = Depends(require_permission("shipments.read"))):
     return one(q("""SELECT r.shipment_id, r.score, r.level, r.delay_prob, o.order_id, o.supplier_id, o.component_id,
-                           o.warehouse_id, o.promised_date
+                           o.warehouse_id, o.promised_date, r.as_of_date, r.model_version
                     FROM serving.risk_scores_shipment r
                     JOIN dwh.fact_shipments s USING (shipment_id)
                     JOIN dwh.fact_orders o USING (order_id)
-                    WHERE r.shipment_id=:s""", s=shipment_id),
+                    WHERE r.shipment_id=:s AND r.as_of_date=(SELECT max(date) FROM dwh.fact_inventory_daily)
+                      AND (s.actual_arrival IS NULL OR s.actual_arrival>r.as_of_date)""", s=shipment_id),
                "shipment (only in-transit shipments are scored)")
 
 
