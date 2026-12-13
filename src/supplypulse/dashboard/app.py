@@ -31,7 +31,7 @@ import requests
 from dash import ALL, MATCH, Dash, Input, Output, State, callback_context, dash_table, dcc, html, no_update
 from flask import abort, has_request_context, request, session
 
-from supplypulse.dashboard import inbox, planning, proposals, stream, warehouse_work
+from supplypulse.dashboard import inbox, live, planning, proposals, stream, warehouse_work
 from supplypulse.dashboard.decision_view import (
     alert_header,
     compare_actions,
@@ -424,6 +424,22 @@ def build_kpi_glossary_section():
 
 
 # ----------------------------------------------------------------------------- Protected Pages
+def portfolio_rows(kind):
+    """Collect full directory options for the map and scenarios across API pages."""
+    result = api(f"/v1/{kind}?limit=500")
+    if failed(result):
+        return result
+    rows = list(result.get(kind, []))
+    for offset in range(500, result.get("total", 0), 500):
+        part = api(f"/v1/{kind}?limit=500&offset={offset}")
+        if failed(part):
+            return part
+        if part.get("as_of_date") != result.get("as_of_date"):
+            return {"_error": "The portfolio changed during loading. Refresh to retry."}
+        rows.extend(part.get(kind, []))
+    return {**result, kind: rows}
+
+
 def overview_inputs(warehouse, *, polling=False):
     # A refresh bypasses the short demo cache, including on other API workers.
     o = api(planning.url("/v1/overview", warehouse_id=warehouse, refresh="true"))
@@ -438,8 +454,11 @@ def overview_inputs(warehouse, *, polling=False):
     sm = api("/v1/summary/latest")
     if str(sm.get("_error", "")).startswith("404:"):
         sm = {}
+    if continuous_ui() and not failed(sm) and str(sm.get("as_of_date"))[:10] != str(o.get("as_of_date"))[:10]:
+        sm = dict(engine="Automatic portfolio briefing", as_of_date=o.get("as_of_date"),
+                  summary="Waiting for the current day's sales and risk calculations to finish.")
     quality = api("/v1/dq/status")
-    return dict(o=o, top_alerts=alerts, sm=sm, s=api("/v1/suppliers?limit=500"),
+    return dict(o=o, top_alerts=alerts, sm=sm, s=portfolio_rows("suppliers"),
                 dq={k: quality.get(k) for k in ("checks", "freshness", "demo_scope", "_error") if k in quality},
                 ports=api("/v1/ports/status"))
 
@@ -575,13 +594,14 @@ def overview_sections(user_prof, warehouse, o, top_alerts, sm, s, dq, ports, cli
     source_detail = html.Details([
         html.Summary("Feed freshness and source checks" + (" · checks unavailable" if not quality_known else "")),
         html.Div([
-            html.P("Excluded from the frozen fixture · " + ", ".join(excluded)) if excluded else None,
+            html.P(("Outside this simulation · " if fixture.get("factory") else "Excluded from the frozen fixture · ") + ", ".join(excluded)) if excluded else None,
             freshness_banner, None if critical_failures else quality_banner,
             html.Ul([html.Li(w) for w in warnings]) if warnings else None,
         ], className="ov-detail-body"),
     ])
     snapshot_date = fmt_date(o.get("as_of_date")).replace("-", " ")
-    scope_text = (f"Frozen synthetic demonstration · {snapshot_date} · {fixture['components']} selected components"
+    mode_label = "Simulated factory" if fixture.get("factory") else "Frozen synthetic demonstration"
+    scope_text = (f"{mode_label} · {snapshot_date} · {fixture['components']} selected components"
                   if fixture else f"{os.getenv('ENVIRONMENT', 'demo').title()} data · snapshot {snapshot_date}")
     metrics = [
         err(o) if failed(o) else None,
@@ -808,9 +828,9 @@ def page_scenario(user_prof: dict):
     if not _has_perm(user_prof, "scenarios.run"):
         return err({"_error": "403 Forbidden: Scenario simulation requires Planner permissions or higher."})
 
-    s = api("/v1/suppliers?limit=500")
+    s = portfolio_rows("suppliers")
     presets = api("/v1/scenarios/presets")
-    comps_res = api("/v1/components?limit=500")
+    comps_res = portfolio_rows("components")
     opts = [{"label": planning.named_id(r.get("supplier_name"), r["supplier_id"]), "value": r["supplier_id"]}
             for r in s.get("suppliers", [])]
     comp_opts = [{"label": planning.named_id(c.get("component_name"), c["component_id"]), "value": c["component_id"]}
@@ -880,6 +900,7 @@ def page_scenario(user_prof: dict):
             ], className="planner-assumptions"),
             html.Button("Compare scenarios", id="btn-sim", n_clicks=0, className="sp-btn sp-btn-primary"),
         ], className="planner-panel"),
+        dcc.Store(id="scenario-live"),
         dcc.Loading(html.Div(id="sc-result")),
     ], className="planner-workspace planner-scenario")
 
@@ -932,6 +953,10 @@ def benchmark_panel(name, data, render):
     ])
 
 
+def continuous_ui():
+    return os.getenv("CONTINUOUS_ENABLED") == "true" and os.getenv("STREAM_MODE") == "factory"
+
+
 def page_monitoring(user_prof: dict):
     m = api("/v1/models/monitoring")
     bt = api("/v1/backtest?preview=true")
@@ -939,6 +964,7 @@ def page_monitoring(user_prof: dict):
     fig_psi = fig_psi_drift(m) if not failed(m) else go.Figure()
     return html.Div([
         planning.title("Model Validation", "Review model drift, past disruptions and benchmark results."),
+        live.health(api, training=True) if continuous_ui() else None,
         monitoring_summary(m),
         html.Div([graph(fig_psi, 340), benchmark_panel("portwatch", bt, replay_report)], className="sp-report-charts"),
         html.P("PortWatch thresholds were selected after examining the historical period. Factory impact requires its own dated outcome."),
@@ -1005,7 +1031,11 @@ def page_health(user_prof: dict):
         job_options.append({"label": "Refresh scores, alerts and briefing", "value": "score_alerts"})
     admin_pipe_controls = html.Section([
         html.H3("Pipeline jobs"),
-        html.P("The demo uses stored scores. You can regenerate its briefing from these records.") if frozen else None,
+        html.P("The portfolio briefing refreshes automatically after sales, scoring and alert changes."
+               if continuous_ui() else
+               "Each simulated day recalculates scores. Refresh the briefing separately after pausing the simulator."
+               if dq["demo_scope"].get("factory") else
+               "The demo uses stored scores. You can regenerate its briefing from these records.") if frozen else None,
         row(planning.field("Operation", dd("pipeline-operation", job_options, "summary" if frozen else "score_alerts")),
             html.Button("Queue refresh", id="btn-trigger-pipeline", n_clicks=0, className="sp-btn sp-btn-primary")),
         html.Div(id="pipeline-trigger-msg", role="status"),
@@ -1016,6 +1046,7 @@ def page_health(user_prof: dict):
 
     parts = [
         planning.title("Data Health", "Check feed dates and pipeline results before using a snapshot."),
+        live.health(api) if continuous_ui() else None,
         *([stream.panel(_has_perm(user_prof, "pipeline.manage"))] if os.getenv("STREAMING_ENABLED") == "true" else []),
         row(
             card("Data quality checks passed", f"{passed_count} / {total_checks}" if total_checks else "No checks recorded",
@@ -1235,7 +1266,7 @@ def build_workspace_shell(user_prof: dict, active_page: str) -> html.Div:
                 html.Div([dcc.Interval(id="proposal-notice-poll", interval=15000),
                           html.Div(id="proposal-notice", role="status")], className="ops-links")
                 if active_page != "alerts" and "alerts.acknowledge" in perms else None,
-                page_body,
+                live.display(user_prof, active_page, page_body) if continuous_ui() and "dashboard.read" in perms else page_body,
             ], className="sp-content"),
         ], className="sp-main"),
     ], className="sp-shell")
@@ -1244,6 +1275,8 @@ def build_workspace_shell(user_prof: dict, active_page: str) -> html.Div:
 # ----------------------------------------------------------------------------- App Initialization & Security
 app = Dash(__name__, suppress_callback_exceptions=True, title="SupplyPulse | Enterprise Supply Chain Intelligence")
 proposals.register(app, api, _get_session_user)
+if continuous_ui():
+    live.register(app, api, _refresh_session_user, PAGE_MAP)
 
 planning.register_callbacks(app, lambda path, **kwargs: api(path, **kwargs))
 warehouse_work.register(app, api)
@@ -1601,7 +1634,7 @@ def regenerate_summary(n):
     r = api("/v1/summary/generate", "post")
     if failed(r):
         return no_update, err(r)
-    return briefing_content(r), "Briefing updated."
+    return briefing_content(r), "Briefing pending." if r.get("engine") == "pending" else "Briefing updated."
 
 
 @app.callback(Output("sup-detail", "children"), Input("sup-pick", "value"))
@@ -1987,7 +2020,7 @@ def load_scenario_preset(clicks, catalog):
 
 @app.callback(
     Output("sc-result", "children"),
-    Input("btn-sim", "n_clicks"),
+    Input("btn-sim", "n_clicks"), Input("scenario-live", "data"),
     State("sc-scope", "value"),
     State("sc-sup", "value"),
     State("sc-region", "value"),
@@ -2005,6 +2038,10 @@ def load_scenario_preset(clicks, catalog):
              (Output("btn-sim", "children"), "Simulating…", "Compare scenarios")],
     prevent_initial_call=True,
 )
+def refresh_scenario(n, version, *values):
+    return run_interactive_simulation(n, *values) if n else no_update
+
+
 def run_interactive_simulation(n, scope, sup, region, crit, comp, delay, out, dem, exp, bridge, bl, buf, warehouse=None):
     started = monotonic()
     reg_val = region if scope == "region" and region else ("ALL" if scope == "region" else None)

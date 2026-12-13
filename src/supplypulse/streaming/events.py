@@ -3,7 +3,7 @@
 import random
 from datetime import date, datetime, timedelta, timezone
 from typing import Annotated, Literal
-from uuid import UUID, uuid4
+from uuid import NAMESPACE_URL, UUID, uuid4, uuid5
 
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, TypeAdapter
 from sqlalchemy import text
@@ -85,10 +85,46 @@ class DemandEvent(Event):
     payload: Demand
 
 
-Contract = TypeAdapter(Annotated[StockEvent | ShipmentEvent | SupplierEvent | DemandEvent, Field(discriminator="event_type")])
+class Day(Strict):
+    database: ID
+    seed: int
+
+
+class FactoryEvent(Event):
+    event_type: Literal["factory.day"]
+    payload: Day
+
+
+def factory_topic(database):
+    return f"factory-days-{database}"
+
+
+def route(event):
+    return factory_topic(event.entity_id) if isinstance(event, FactoryEvent) else TOPICS[event.event_type]
+
+
+def next_day(conn, seed):
+    database, prior = conn.execute(text("SELECT current_database(), max(date) FROM dwh.fact_inventory_daily")).one()
+    return FactoryEvent(
+        event_id=uuid5(NAMESPACE_URL, f"factory/{database}/{prior}"),
+        event_timestamp=datetime.now(timezone.utc),
+        entity_id=database,
+        source="supplypulse.synthetic",
+        schema_version=1,
+        snapshot=prior,
+        event_type="factory.day",
+        payload=Day(database=database, seed=seed),
+    )
+
+
+Contract = TypeAdapter(
+    Annotated[FactoryEvent | StockEvent | ShipmentEvent | SupplierEvent | DemandEvent, Field(discriminator="event_type")]
+)
 
 
 def key(kind, p):
+    if kind == "factory.day":
+        return p["database"]
     if kind == "shipment.delay":
         return p["shipment_id"]
     if kind == "supplier.disruption":
@@ -99,7 +135,7 @@ def key(kind, p):
 def decode(raw: bytes, topic: str, message_key: bytes) -> Event:
     e = Contract.validate_json(raw)
     if (
-        TOPICS[e.event_type] != topic
+        route(e) != topic
         or key(e.event_type, e.payload.model_dump()) != e.entity_id
         or message_key != e.entity_id.encode()
         or e.event_timestamp > datetime.now(timezone.utc) + timedelta(minutes=2)

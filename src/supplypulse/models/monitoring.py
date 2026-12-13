@@ -70,7 +70,7 @@ def calibration_metrics(frame):
             "ece": reliability["ece"], "reliability": reliability["bins"]}
 
 
-def run_model_monitoring(eng=None):
+def run_model_monitoring(eng=None, *, persist=True):
     import json
 
     from sqlalchemy import text
@@ -125,5 +125,6 @@ def run_model_monitoring(eng=None):
         report["status"] = "error"
         report["error"] = type(exc).__name__
         log.warning("Model monitoring unavailable (%s)", type(exc).__name__)
-    save_validation("model_monitoring", report)
+    if persist:
+        save_validation("model_monitoring", report)
     return report

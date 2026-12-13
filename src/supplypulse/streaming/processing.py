@@ -10,7 +10,8 @@ from sqlalchemy import text
 from supplypulse.features.build_features import demand_statistics
 from supplypulse.models.score import Models
 from supplypulse.risk.delivery_refresh import refresh_scope
-from supplypulse.streaming.events import Demand, Inventory, Shipment, Supplier
+from supplypulse.streaming.control import factory_mode
+from supplypulse.streaming.events import Day, Demand, Inventory, Shipment, Supplier
 
 POINT = "component_id=:component_id AND warehouse_id=:warehouse_id"
 SCORE = text(f"SELECT score FROM serving.risk_scores_stockpoint WHERE {POINT} AND as_of_date=:day")
@@ -130,48 +131,57 @@ def process(engine, e, meta):
         )
         if not inserted.rowcount:
             return "duplicate"
-        if not conn.execute(
-            text(f"""SELECT 1 FROM dwh.fact_inventory_daily WHERE {POINT}
-            AND date=:day AND date=(SELECT max(date) FROM dwh.fact_inventory_daily)
-            AND EXISTS (SELECT 1 FROM dwh.supplier_components WHERE supplier_id=:supplier_id AND component_id=:component_id
-                AND is_primary)"""),
-            k,
-        ).scalar():
-            raise ValueError("Unknown stockpoint, supplier or date")
-        stale = conn.execute(
-            text("""SELECT 1 FROM serving.processed_events WHERE entity_id=:entity AND topic=:topic
-            AND processing_status IN ('processed','unchanged') AND event_timestamp>=:stamp LIMIT 1"""),
-            params,
-        ).scalar()
-        # When a planner receives goods during a backlog, an older count must not erase the receipt.
-        if isinstance(e.payload, Inventory):
-            stale = stale or conn.scalar(
-                text("""SELECT EXISTS(SELECT 1 FROM serving.audit_log
-                WHERE action='record_delivery' AND event_time > :stamp
-                AND details->'request'->>'component_id'=:component_id
-                AND details->'request'->>'warehouse_id'=:warehouse_id)"""),
-                dict(k, stamp=e.event_timestamp),
-            )
-        before = conn.execute(SCORE, k).scalar_one()
-        status = "stale" if stale else "unchanged"
-        alerts = []
-        if not stale and update(conn, e, k):
-            high = conn.execute(text("SELECT coalesce(max(alert_id),0) FROM serving.alerts")).scalar_one()
-            refresh_scope(conn, k, model=models(), delivery=False)
-            alerts = list(
-                conn.execute(
-                    text("SELECT alert_id FROM serving.alerts WHERE alert_id>:high AND xmin=pg_current_xact_id()::text::xid"),
-                    {"high": high},
-                ).scalars()
-            )
+        high = conn.scalar(text("SELECT coalesce(max(alert_id),0) FROM serving.alerts"))
+        if isinstance(e.payload, Day):
+            from supplypulse.streaming.factory import advance
+
+            if not factory_mode() or e.payload.database != conn.scalar(text("SELECT current_database()")):
+                raise ValueError("Invalid simulation database")
+            details = advance(conn, e.snapshot, e.payload.seed, models(), str(e.event_id))
             status = "processed"
-        details = dict(
-            snapshot=str(e.snapshot),
-            payload=e.payload.model_dump(mode="json"),
-            before=before,
-            after=conn.execute(SCORE, k).scalar_one(),
-            alerts=alerts,
+        else:
+            if factory_mode():
+                raise ValueError("Snapshot events disabled in factory mode")
+            if not conn.execute(
+                text(f"""SELECT 1 FROM dwh.fact_inventory_daily WHERE {POINT}
+                AND date=:day AND date=(SELECT max(date) FROM dwh.fact_inventory_daily)
+                AND EXISTS (SELECT 1 FROM dwh.supplier_components WHERE supplier_id=:supplier_id AND component_id=:component_id
+                    AND is_primary)"""),
+                k,
+            ).scalar():
+                raise ValueError("Unknown stockpoint, supplier or date")
+            stale = conn.execute(
+                text("""SELECT 1 FROM serving.processed_events WHERE entity_id=:entity AND topic=:topic
+                AND processing_status IN ('processed','unchanged') AND event_timestamp>=:stamp LIMIT 1"""),
+                params,
+            ).scalar()
+            # When a planner receives goods during a backlog, an older count must not erase the receipt.
+            if isinstance(e.payload, Inventory):
+                stale = stale or conn.scalar(
+                    text("""SELECT EXISTS(SELECT 1 FROM serving.audit_log
+                    WHERE action='record_delivery' AND event_time > :stamp
+                    AND details->'request'->>'component_id'=:component_id
+                    AND details->'request'->>'warehouse_id'=:warehouse_id)"""),
+                    dict(k, stamp=e.event_timestamp),
+                )
+            before = conn.execute(SCORE, k).scalar_one()
+            status = "stale" if stale else "unchanged"
+            if not stale and update(conn, e, k):
+                refresh_scope(conn, k, model=models(), delivery=False)
+                status = "processed"
+            details = dict(
+                snapshot=str(e.snapshot),
+                payload=e.payload.model_dump(mode="json"),
+                before=before,
+                after=conn.execute(SCORE, k).scalar_one(),
+            )
+        alerts = list(
+            conn.execute(
+                text("SELECT alert_id FROM serving.alerts WHERE alert_id>:high AND xmin=pg_current_xact_id()::text::xid"),
+                {"high": high},
+            ).scalars()
         )
+        details["alerts"] = alerts
         conn.execute(
             text("""UPDATE serving.processed_events SET processing_status=:status, latency_ms=:ms,
             alerts_generated=:alerts,details=cast(:details AS jsonb),processed_at=clock_timestamp() WHERE event_id=:uid"""),

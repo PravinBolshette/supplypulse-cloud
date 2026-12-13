@@ -1,5 +1,4 @@
 """Interactive planner ownership, receipts, stockpoint detail and CSV imports."""
-import base64
 import hashlib
 
 from dash import Input, Output, State, ctx, dcc, html, no_update
@@ -64,12 +63,12 @@ def alert_tools(alert, can_edit, api):
 
 
 def import_page(user):
-    return html.Div([planning.title("Warehouse imports","Preview a CSV file, correct any errors, then save the records."),
+    return html.Div([planning.title("Warehouse imports","Preview a CSV or Excel file, correct any errors, then save the records."),
         planning.field("Record type",dcc.Dropdown(id="import-kind",options=[
             {"value":k,"label":v} for k,v in [("orders","Purchase orders"),("shipments","Shipments and receipts"),
             ("suppliers","Suppliers"),("inventory","Inventory balances"),("demand","Daily demand")]],value="orders",clearable=False)),
         html.Div(id="import-fields"),
-        dcc.Upload(html.Button("Choose CSV file", className="sp-btn sp-btn-outline"),id="import-upload",accept=".csv,text/csv"),
+        dcc.Upload(html.Button("Choose CSV or Excel file", className="sp-btn sp-btn-outline"),id="import-upload",accept=".csv,.xlsx,text/csv"),
         html.Div(id="import-preview",role="status"),dcc.Store(id="import-verified"),
         html.Button("Save imported records",id="import-save",disabled=True,n_clicks=0,className="sp-btn"),
         html.Div(id="import-result",role="status")],className="planner-panel")
@@ -78,7 +77,8 @@ def import_page(user):
 def decoded(contents):
     if len(contents)>2_700_000:
         raise ValueError("Choose a CSV smaller than 2 MB.")
-    return base64.b64decode(contents.split(",",1)[1],validate=True).decode("utf-8-sig")
+    from supplypulse.streaming.erp import from_upload
+    return from_upload(contents)
 
 
 def fingerprint(kind, contents):
@@ -135,11 +135,11 @@ def register(app,api):
                   Input("import-kind","value"),Input("import-upload","contents"),State("import-upload","filename"))
     def preview(kind,contents,name):
         if not contents:
-            return "Choose a UTF-8 CSV containing up to 5,000 rows.",None,True
+            return "Choose a UTF-8 CSV or Excel workbook containing up to 5,000 rows.",None,True
         try:
             body=dict(name=name,content=decoded(contents))
         except (ValueError,IndexError):
-            return "Choose a valid UTF-8 CSV smaller than 2 MB.",None,True
+            return "Choose a valid UTF-8 CSV or Excel workbook smaller than 2 MB.",None,True
         result=api(f"/v1/warehouse-files/{kind}/preview","post",json=body)
         if "_error" in result:
             return result["_error"],None,True

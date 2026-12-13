@@ -8,7 +8,13 @@ Imagine a warehouse with **16 valves left**. It uses **10 a day**, and a deliver
 
 ![SupplyPulse planner overview showing six open alerts and the pressure control valve as the first priority](docs/overview.png)
 
+## Continuous updates across warehouses
+
+[Start the connected workspace](CONTINUOUS.md) to try a moving operating date, an independent simulated ERP client, CSV and Excel imports, authenticated updates, optional public feeds, automatic dashboard refresh and model checks. The warehouse activity is synthetic. Public observations have their own real publication dates. Use a separate practice database to keep the original case unchanged.
+
 ## Optional Kafka exercise
+
+**[Run the simulated factory](KAFKA_SETUP.md#simulated-factory)** to move beyond the fixed 31 October 2026 snapshot. Each message advances all warehouses by one day. Demand consumes stock, low inventory triggers purchase orders, and shipments arrive on time or late. Watch the date, risk scores, alerts and exposure change on Overview. Open Data Health to see each day's stock movements. This mode uses synthetic records in a separate database. It does not connect to a company's live systems.
 
 Use [the Kafka setup guide](KAFKA_SETUP.md) to run a separate, writable copy of the synthetic portfolio. The standard startup below works without Kafka. In **Data Health → Real-Time Event Monitoring**, an administrator can start or pause the simulator. Planners can watch shipment, inventory, supplier and demand updates, compare scores and open resulting alerts. Kafka carries messages. SupplyPulse runs the saved predictors and alert rules. All example events are simulated.
 

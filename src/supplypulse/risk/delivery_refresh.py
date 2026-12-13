@@ -68,7 +68,8 @@ def refresh_scope(conn, receipt, *, model=None, delivery=True):
     else:
         # Stream events preserve historical delivery measures and refresh all supplier mix inputs.
         operational = SUP_MIX
-    model = model or Models()
+    from supplypulse.streaming.delay_models import selected_delays
+    model = selected_delays(conn, day, model or Models())
     # A changed supplier can affect every warehouse carrying one of its parts.
     points = conn.execute(text("""SELECT i.component_id,i.warehouse_id,i.on_hand,i.on_order
         FROM dwh.fact_inventory_daily i WHERE i.date=:day AND (i.component_id=:component_id OR EXISTS

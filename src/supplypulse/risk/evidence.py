@@ -67,7 +67,13 @@ class EvidenceBuilder:
             return
         keys = alerts[["component_id", "warehouse_id", "created"]].rename(columns={"created": "as_of_date"})
         rows = keys.merge(self.sp, on=["component_id", "warehouse_id", "as_of_date"], how="left")
-        sh = self.models.shap_stockpoint(rows)
+        from supplypulse.streaming.champion import Challenger, selected
+        from supplypulse.streaming.erp import active
+
+        if active():
+            self.models = selected(self.eng, rows.as_of_date.iloc[0].date(), self.models)
+        sh = (self.models.contributions(rows) if isinstance(self.models, Challenger)
+              else self.models.shap_stockpoint(rows))
         for i, r in enumerate(rows.itertuples()):
             self._shap[(r.component_id, r.warehouse_id, r.as_of_date)] = (
                 sh.iloc[i], rows.iloc[i][self.models.stock_feats])
@@ -199,10 +205,13 @@ class EvidenceBuilder:
                 if abs(contrib[f]) <= 0.05:
                     continue
                 direction = "raises" if contrib[f] > 0 else "lowers"
+                linear = hasattr(self.models, "contributions")
+                method = "linear contribution" if linear else "SHAP"
                 items.append(dict(
                     event_time=t, signal_type="model_driver",
-                    description=f"Model driver: {DESCRIPTIONS.get(f, f)} = {vals[f]:.2f} {direction} the model score (SHAP {contrib[f]:+.2f} log-odds)",
-                    value=float(vals[f]), baseline=None, change_pct=None, source="XGBoost (tree SHAP)",
+                    description=f"Model driver: {DESCRIPTIONS.get(f, f)} = {vals[f]:.2f} {direction} the model score ({method} {contrib[f]:+.2f} log-odds)",
+                    value=float(vals[f]), baseline=None, change_pct=None,
+                    source="Logistic regression" if linear else "XGBoost (tree SHAP)",
                     raw_shap=float(contrib[f]), explanation_scale="raw_margin_log_odds",
                     strength=float(np.clip(abs(contrib[f]) / 3, 0, 1)) * 0.7))
 
@@ -332,6 +341,23 @@ def generate_counterfactual_explanation(
         except Exception:
             feat = None
 
+    from supplypulse.streaming.erp import active
+    live_model = None
+    if active():
+        from supplypulse.models.score import StockpointModel
+        from supplypulse.streaming.champion import selected
+        if hasattr(eng, "scalar"):
+            live_model = selected(eng, t.date(), StockpointModel())
+        else:
+            with (eng or get_engine()).connect() as c:
+                live_model = selected(c, t.date(), StockpointModel())
+
+    def predict(frame, fallback_p):
+        if live_model is None:
+            return _predict_p_stockout(frame, fallback_p=fallback_p)
+        frame.attrs.update(method="active_model", feature_completeness=1.0)
+        return float(live_model.p_stock(frame)[0])
+
     scenarios = []
 
     if feat is not None:
@@ -361,7 +387,7 @@ def generate_counterfactual_explanation(
                     sd = max(0.5, float(sd)) if pd.notna(sd) else 1.0
                     cf1["stockout_prob_14d"] = norm.sf((cf1["on_hand"] + cf1["inbound_14d"] - 14 * mean) / (sd * np.sqrt(14)))
                 cf1_df = pd.DataFrame([cf1])
-                cf1_p = _predict_p_stockout(cf1_df, fallback_p=cur_p)
+                cf1_p = predict(cf1_df, fallback_p=cur_p)
                 cf1_rule = float(stockpoint_rule_score(cf1_df).iloc[0])
                 cf1_score = round(float(stockpoint_score([cf1_p], [cf1_rule]).iloc[0]), 1)
                 cf1_level = str(level_of(cf1_score))
@@ -387,7 +413,7 @@ def generate_counterfactual_explanation(
         cf2["below_safety"] = 1.0 if cf2["inv_vs_safety"] < 1.0 else 0.0
         cf2["cover_after_inbound"] = float(cf2.get("cover_after_inbound", 0.0)) + (added_stock / usage)
         cf2_df = pd.DataFrame([cf2])
-        cf2_p = _predict_p_stockout(cf2_df, fallback_p=max(0.03, cur_p * 0.40))
+        cf2_p = predict(cf2_df, fallback_p=max(0.03, cur_p * 0.40))
         cf2_rule = float(stockpoint_rule_score(cf2_df).iloc[0])
         cf2_score = round(float(stockpoint_score([cf2_p], [cf2_rule]).iloc[0]), 1)
         cf2_level = str(level_of(cf2_score))
@@ -411,7 +437,7 @@ def generate_counterfactual_explanation(
         cf3["single_source"] = 0.0
         cf3["n_sources"] = max(2, int(cf3.get("n_sources", 1)))
         cf3_df = pd.DataFrame([cf3])
-        cf3_p = _predict_p_stockout(cf3_df, fallback_p=max(0.04, cur_p * 0.50))
+        cf3_p = predict(cf3_df, fallback_p=max(0.04, cur_p * 0.50))
         cf3_rule = float(stockpoint_rule_score(cf3_df).iloc[0])
         cf3_score = round(float(stockpoint_score([cf3_p], [cf3_rule]).iloc[0]), 1)
         cf3_level = str(level_of(cf3_score))
@@ -432,6 +458,8 @@ def generate_counterfactual_explanation(
         scenario.setdefault("feature_completeness", 0.0)
         scenario["confidence_range"] = None  # No empirical interval has been validated.
         scenario["model_version"] = None
+        if scenario["method"] == "active_model":
+            scenario["model_version"] = live_model.version
         if scenario["method"] == "calibrated_model":
             from supplypulse.models.provenance import stockpoint_version
             scenario["model_version"] = stockpoint_version(Path(_MODEL_CACHE["directory"]))

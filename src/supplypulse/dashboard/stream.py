@@ -25,11 +25,145 @@ def panel(manage):
     )
 
 
+def factory_activity(data):
+    items = []
+    latest = None
+    for event in data["recent"]:
+        detail = event["details"]
+        if not detail:
+            items.append(html.Tr(html.Td(f"Day failed · {event['error_message']}. Check the consumer logs.", colSpan=10)))
+            continue
+        latest = latest or detail
+        totals = detail["totals"]
+        items.append(
+            html.Tr(
+                [
+                    html.Td(value, style={"padding": "8px"})
+                    for value in (
+                        detail["snapshot"],
+                        totals["opening"],
+                        totals["received"],
+                        totals["demand"],
+                        totals["consumed"],
+                        totals["shortage"],
+                        totals["closing"],
+                        detail["orders"],
+                        len(detail["dispatched"]),
+                        len(detail["alerts"]),
+                    )
+                ]
+            )
+        )
+    output = [
+        html.H4(f"Simulated factory · {data['business_date']}"),
+        html.P(
+            "Each event advances one day. Opening stock plus deliveries minus units used gives closing stock. "
+            "These balances are recorded before subsequent sales and manual adjustments. "
+            "Open a stockpoint to see its current inventory. Pause before making manual changes."
+        ),
+    ]
+    if not latest:
+        return output + [html.P("Waiting for the first completed day." if not items else "Day failed. Check the consumer logs.")]
+    output.append(
+        html.Div(
+            html.Table(
+                [
+                    html.Thead(
+                        html.Tr(
+                            [
+                                html.Th(x)
+                                for x in (
+                                    "Day",
+                                    "Opening",
+                                    "Received",
+                                    "Demand",
+                                    "Used",
+                                    "Short",
+                                    "Closing",
+                                    "New orders",
+                                    "Dispatches",
+                                    "New alerts",
+                                )
+                            ]
+                        )
+                    ),
+                    html.Tbody(items),
+                ],
+                style={"width": "100%", "textAlign": "left"},
+            ),
+            style={"overflowX": "auto"},
+        )
+    )
+    scores = latest["scores"]
+    output.append(
+        html.P(
+            f"Latest update · {scores['stockpoints']} stockpoints · {scores['suppliers']} suppliers · "
+            f"{scores['shipments']} shipments scored · {scores['forecasts']} daily forecast values"
+        )
+    )
+    rows = []
+    for point in latest["rows"]:
+        part, wh = point["component_id"], point["warehouse_id"]
+        link = dcc.Link(f"{part} · {wh}", href=f"/app/inventory?component_id={part}&warehouse_id={wh}")
+        rows.append(
+            html.Tr(
+                [html.Td(link)]
+                + [
+                    html.Td(point[k])
+                    for k in (
+                        "opening",
+                        "received",
+                        "consumed",
+                        "shortage",
+                        "closing",
+                        "ordered",
+                        "on_order",
+                    )
+                ]
+            )
+        )
+    output.append(
+        html.Details(
+            [
+                html.Summary(f"Stock movements on {latest['snapshot']} · select a component to inspect current inventory"),
+                html.Div(
+                    html.Table(
+                        [
+                            html.Thead(
+                                html.Tr(
+                                    [
+                                        html.Th(x)
+                                        for x in (
+                                            "Stockpoint",
+                                            "Opening",
+                                            "Received",
+                                            "Used",
+                                            "Short",
+                                            "Closing",
+                                            "Ordered today",
+                                            "Still on order",
+                                        )
+                                    ]
+                                )
+                            ),
+                            html.Tbody(rows),
+                        ],
+                        style={"width": "100%", "textAlign": "left"},
+                    ),
+                    style={"overflow": "auto", "maxHeight": "340px"},
+                ),
+            ]
+        )
+    )
+    return output
+
+
 def activity(data):
     if not data.get("enabled"):
         return html.P("Monitoring unavailable. Check streaming setup and permissions.")
+    factory = data.get("mode") == "factory"
     items = []
-    for row in data["recent"]:
+    for row in [] if factory else data["recent"]:
         detail = row["details"] or {}
         when = (row["event_timestamp"] or row["processed_at"])[:19].replace("T", " ")
         change = f"{detail['before']:.1f} → {detail['after']:.1f}" if detail else row["error_message"]
@@ -71,7 +205,11 @@ def activity(data):
             f"Processed in the last minute {data['processed_last_minute']} · Average processing time "
             + (f"{data['average_ms']} ms" if data["average_ms"] is not None else "pending")
         ),
-        html.P("Up to three recent records per topic. Risk is for the displayed component and warehouse."),
+        *(
+            factory_activity(data)
+            if factory
+            else [html.P("Up to three recent records per topic. Risk is for the displayed component and warehouse.")]
+        ),
         html.Div(
             html.Table(
                 [
@@ -99,7 +237,7 @@ def activity(data):
             style={"overflowX": "auto"},
         )
         if items
-        else html.P("Waiting for the first event."),
+        else (None if factory else html.P("Waiting for the first event.")),
         dcc.Link("Open Alerts & Actions", href="/app/alerts"),
     ]
 

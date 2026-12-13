@@ -12,13 +12,19 @@ from uuid import NAMESPACE_URL, uuid5
 from sqlalchemy import text
 
 from supplypulse.db import get_engine
-from supplypulse.streaming.control import enabled
-from supplypulse.streaming.events import DLT, TOPICS, generate
+from supplypulse.streaming.control import enabled, factory_mode, sales_pending
+from supplypulse.streaming.events import DLT, TOPICS, factory_topic, generate, next_day
 from supplypulse.streaming.transport import handle, publish, retry
 
 stop = threading.Event()
 log = logging.getLogger("streaming")
 GROUP = "supplypulse-synthetic-v1"
+
+
+def active_topics():
+    if factory_mode():
+        return [factory_topic(get_engine().url.database)]
+    return list(TOPICS.values())
 
 
 def connect():
@@ -27,7 +33,7 @@ def connect():
 
     config = {"bootstrap.servers": os.environ["KAFKA_BOOTSTRAP"], "socket.timeout.ms": 10000}
     admin = AdminClient(config)
-    retention = dict.fromkeys(TOPICS.values(), 3)
+    retention = dict.fromkeys(active_topics(), 3)
     retention[DLT] = 7
     topics = [NewTopic(name, 1, 1, config={"retention.ms": str(86400000 * days)}) for name, days in retention.items()]
     for f in admin.create_topics(topics, request_timeout=10).values():
@@ -63,6 +69,7 @@ def produce(engine, producer):
     interval = max(0.2, float(os.getenv("STREAM_INTERVAL", "5")))
     count = max(0, int(os.getenv("STREAM_COUNT", "0")))
     seed = int(os.getenv("STREAM_SEED", "7"))
+    last = None
     due = beat = 0
     with engine.connect() as lock:
         if not lock.scalar(text("SELECT pg_try_advisory_lock(7823463)")):
@@ -85,7 +92,22 @@ def produce(engine, producer):
             uid = uuid5(NAMESPACE_URL, f"{engine.url.database}/{state.generation}/{state.sent}/{seed}")
             try:
                 with engine.connect() as conn:
-                    event = generate(conn, state.sent, seed, uid=uid)
+                    if factory_mode():
+                        event = next_day(conn, seed)
+                        if os.getenv("ERP_SALES") == "true" and sales_pending(conn, event.snapshot):
+                            stop.wait(0.5)
+                            continue
+                        # Do not queue the same day while the consumer is still scoring it.
+                        if last == (state.generation, event.snapshot) or conn.scalar(
+                            text("""
+                            SELECT EXISTS(SELECT 1 FROM serving.pipeline_jobs
+                            WHERE status IN ('queued','running') AND steps='["delivery_risk_refresh"]'::jsonb)
+                        """)
+                        ):
+                            stop.wait(0.5)
+                            continue
+                    else:
+                        event = generate(conn, state.sent, seed, uid=uid)
                 retry(lambda event=event: publish(producer, event))
             except Exception:
                 with engine.begin() as conn:
@@ -94,10 +116,14 @@ def produce(engine, producer):
             with engine.begin() as conn:
                 conn.execute(
                     text("""UPDATE serving.stream_control SET generated=generated+1,last_sent=clock_timestamp(),
+                    last_factory_day=coalesce(:snapshot,last_factory_day),
                     sent=sent+cast(generation=:gen AS int),
-                    running=running AND NOT (generation=:gen AND :limit_n>0 AND sent+1>=:limit_n)"""),
-                    {"gen": state.generation, "limit_n": count},
+                    running=running AND NOT (generation=:gen AND :limit_n>0 AND sent+1>=:limit_n)
+                    WHERE CAST(:snapshot AS date) IS NULL OR last_factory_day IS DISTINCT FROM :snapshot"""),
+                    {"gen": state.generation, "limit_n": count, "snapshot": event.snapshot if factory_mode() else None},
                 )
+            if factory_mode():
+                last = (state.generation, event.snapshot)
             due = time.monotonic() + interval
             beat = 0
 
@@ -115,7 +141,7 @@ def consume(engine, config, producer):
             "max.poll.interval.ms": 180000,
         }
     )
-    consumer.subscribe(list(TOPICS.values()))
+    consumer.subscribe(active_topics())
     beat = 0
     try:
         while not stop.is_set():
@@ -149,6 +175,8 @@ def main():
     handler = logging.StreamHandler()
     handler.setFormatter(JsonLog())
     logging.basicConfig(level=logging.INFO, handlers=[handler], force=True)
+    if os.getenv("STREAM_MODE", "snapshot") not in {"snapshot", "factory"}:
+        raise RuntimeError("Invalid STREAM_MODE")
     if not enabled():
         raise RuntimeError("Requires an enabled demo stream database")
     for sig in (signal.SIGTERM, signal.SIGINT):

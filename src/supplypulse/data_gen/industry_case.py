@@ -31,7 +31,8 @@ def _write(conn, qualified_name, rows):
 
 def load_operations(conn):
     _write(conn, "dwh.dim_supplier", [dict(supplier_id=SUPPLIER, supplier_name="Shanghai Valve Works (synthetic)",
-           country_iso3="CHN", region="Asia", tier=1, financial_health_score=80, source="synthetic_case", batch_id=BATCH)])
+           country_iso3="CHN", region="Asia", lat=31.23, lon=121.47, tier=1,
+           financial_health_score=80, source="synthetic_case", batch_id=BATCH)])
     _write(conn, "dwh.dim_component", [dict(component_id=COMPONENT, component_name="Pressure control valve",
                                             criticality="A", category="Machinery", unit_cost=100)])
     _write(conn, "dwh.dim_warehouse", [dict(warehouse_id=WAREHOUSE, warehouse_name="Rotterdam case warehouse",

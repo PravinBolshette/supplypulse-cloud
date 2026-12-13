@@ -26,7 +26,8 @@ def fmt(value, unit="", precision=0):
             return "Unavailable"
     except (ValueError, TypeError):
         return "Unavailable"
-    return f"{value:,.{precision}f}{unit}"
+    suffix = " unit" if unit == " units" and value == 1 else unit
+    return f"{value:,.{precision}f}{suffix}"
 
 
 def pct(value):
@@ -35,7 +36,7 @@ def pct(value):
 
 def title(label, description, stamp=None):
     return html.Header(
-        [html.H2(label), html.P(description), html.Small(f"Snapshot {str(stamp)[:10]}") if stamp else None],
+        [html.H2(label), html.P(description), html.Small(f"Snapshot {str(stamp)[:10]}", **({"id": "stock-date"} if label == "Inventory & Demand" else {})) if stamp else None],
         className="ops-header",
     )
 
@@ -142,6 +143,7 @@ def inventory(user, api):
             dcc.Interval(id="delivery-refresh-tick", interval=3000, disabled=True),
             html.Div(id="delivery-result", role="status"),
             html.Div(id="delivery-refresh-status", role="status"),
+            dcc.Store(id="stock-live"),
             dcc.Store(id="stock-risk"),
             dcc.Tabs(
                 id="stock-tab",
@@ -175,6 +177,9 @@ def forecast_panel(api, cid, warehouse=None):
     return html.Div(
         [
             html.H3("Component demand across all warehouses"),
+            notice("Simulated forecast based on the average for each weekday over the last 28 days. "
+                   "The historical model results below refer to the original evaluation.")
+            if result.get("forecast_method") == "factory-weekday-28d" else None,
             notice(f"Forecast scope · {cid}, all warehouses. The {warehouse} selection applies to inventory.")
             if warehouse else None,
             html.P(
@@ -402,10 +407,10 @@ def register_callbacks(app, api):
         Output("stock-warehouse", "options"),
         Output("stock-warehouse", "value"),
         inputs=dict(cid=Input("stock-component", "value"), saved=Input("delivery-saved", "data"),
-                    finished=Input("delivery-refresh-finished", "data"),
+                    finished=Input("delivery-refresh-finished", "data"), live=Input("stock-live", "data"),
                     initial=State("stock-initial-location", "data"), current_warehouse=State("stock-warehouse", "value")),
     )
-    def locations(cid, initial, current_warehouse, saved=None, finished=None):
+    def locations(cid, initial, current_warehouse, saved=None, finished=None, live=None):
         if not cid:
             return {}, [], None
         risk = api(f"/v1/components/{quote(cid, safe='')}/risk")
@@ -417,6 +422,8 @@ def register_callbacks(app, api):
         if requested and requested not in available:
             options.append({"value": requested, "label": f"{requested} (no current score)"})
         preferred = current_warehouse if current_warehouse in stocked else None
+        if live and current_warehouse in available:
+            return risk, options, current_warehouse
         if saved and preferred:
             return risk, options, preferred
         return risk, options, requested or preferred or next(iter(stocked), None)

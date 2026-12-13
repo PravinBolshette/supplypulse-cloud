@@ -7,8 +7,9 @@ import time
 from uuid import NAMESPACE_URL, uuid5
 
 from sqlalchemy import text
+from sqlalchemy.exc import InterfaceError, OperationalError
 
-from supplypulse.streaming.events import DLT, TOPICS, decode
+from supplypulse.streaming.events import DLT, decode, route
 from supplypulse.streaming.processing import process
 
 log = logging.getLogger("streaming")
@@ -35,7 +36,7 @@ def send(producer, topic, key, raw):
 
 def publish(producer, event):
     raw = event.model_dump_json().encode()
-    topic = TOPICS[event.event_type]
+    topic = route(event)
     key = event.entity_id.encode()
     decode(raw, topic, key)
     send(producer, topic, key, raw)
@@ -53,6 +54,8 @@ def quarantine(engine, producer, msg, meta, exc):
     )
     send(producer, DLT, uid.encode(), json.dumps(record).encode())
     with engine.begin() as conn:
+        if meta["topic"].startswith("factory-days-"):
+            conn.execute(text("UPDATE serving.stream_control SET running=false"))
         conn.execute(
             text("""INSERT INTO serving.processed_events(event_id,topic,partition_id,offset_id,
             processing_status,error_message) VALUES (:uid,:topic,:part,:pos,'failed',:reason) ON CONFLICT DO NOTHING"""),
@@ -66,6 +69,9 @@ def handle(engine, consumer, producer, msg):
         event = decode(msg.value(), meta["topic"], msg.key())
         status = retry(lambda: process(engine, event, meta))
         log.info("event_id=%s status=%s", event.event_id, status)
+    except (InterfaceError, OperationalError):
+        # Leave the offset uncommitted for redelivery after the worker reconnects.
+        raise
     except Exception as exc:
         log.error("quarantining %s cause=%s", meta, type(exc).__name__)
         quarantine(engine, producer, msg, meta, exc)

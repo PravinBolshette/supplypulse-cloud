@@ -3,7 +3,7 @@ import csv
 import hashlib
 import io
 import os
-from contextlib import closing
+from contextlib import closing, contextmanager
 from datetime import date
 from decimal import Decimal, InvalidOperation
 from typing import Literal
@@ -87,66 +87,96 @@ def build_router(permission, invalidate):
     @router.post("/warehouse-files/{kind}/{operation}")
     def upload(kind: Kind, operation: Literal["preview", "save"], body: CsvFile,
                user=Depends(permission("erp.ingest"))):
-        digest = hashlib.sha256((kind+"\n"+body.content).encode()).hexdigest()
-        loader = ERPLoader(source_system="warehouse_csv_"+user.user)
-        try:
-            rows, clean, result = parse_file(body, kind, loader)
-        except (ValueError, csv.Error, KeyError) as exc:
-            raise HTTPException(422, str(exc)) from exc
-        feedback = dict(total=len(rows), preview=rows[:8], rejected=result.rejected_count,
-                        duplicates=result.duplicate_count, errors=result.errors[:12])
-        if result.errors or result.rejected_count:
-            return dict(feedback, status="invalid")
-        table = TABLES[kind]
-        keys = NATURAL_KEYS[kind]
-        payload = clean.to_json(orient="records", date_format="iso")
-        source = f"json_populate_recordset(NULL::dwh.{table}, %s::json)"
-        with closing(get_connection()) as conn, conn, conn.cursor() as cur:
-            saving = operation == "save"
-            if saving:
-                cur.execute("SELECT pg_advisory_xact_lock(%s)", (int(digest[:15],16),))
-                cur.execute("SELECT batch_id FROM dwh.erp_ingestion_registry WHERE file_checksum=%s AND status='SUCCESS'", (digest,))
-                previous = cur.fetchone()
-                if previous:
-                    return dict(feedback, status="already imported", added=0, updated=0, batch_id=previous[0])
-                cur.execute(f"LOCK TABLE dwh.{table} IN SHARE ROW EXCLUSIVE MODE")
-            refs = {"orders": [("supplier_id","dim_supplier"),("warehouse_id","dim_warehouse"),("component_id","dim_component")],
-                    "shipments": [("order_id","fact_orders")],
-                    "inventory": [("warehouse_id","dim_warehouse"),("component_id","dim_component")],
-                    "demand": [("warehouse_id","dim_warehouse"),("component_id","dim_component")]}
-            for key, master in refs.get(kind, []):
-                cur.execute(f"SELECT DISTINCT src.{key} FROM {source} src LEFT JOIN dwh.{master} ref USING({key}) "
-                            f"WHERE ref.{key} IS NULL LIMIT 8", (payload,))
-                unknown = [r[0] for r in cur.fetchall()]
-                if unknown:
-                    raise HTTPException(422, f"Unknown {key}: {', '.join(unknown)}")
-            if kind in ("orders","shipments"):
-                identity = ["supplier_id","warehouse_id","component_id"] if kind == "orders" else ["order_id"]
-                matches = " OR ".join(f"src.{col} IS DISTINCT FROM dst.{col}" for col in identity)
-                cur.execute(f"SELECT src.{keys[0]} FROM {source} src JOIN dwh.{table} dst USING({keys[0]}) "
-                            f"WHERE {matches} LIMIT 1",(payload,))
-                bad = cur.fetchone()
-                if bad:
-                    raise HTTPException(422, f"{bad[0]} already belongs to a different order, supplier or stockpoint.")
-            if not saving:
-                return dict(feedback, status="ready")
-            joined = ", ".join(keys)
-            cur.execute(f"SELECT count(*) FROM (SELECT DISTINCT {joined} FROM {source}) src "
-                        f"LEFT JOIN dwh.{table} dst USING({joined}) WHERE dst.{keys[0]} IS NULL", (payload,))
-            added = cur.fetchone()[0]
-            loader._upsert_to_db(kind, clean, connection=conn)
-            cur.execute(f"SELECT count(*) FROM dwh.{table} WHERE batch_id=%s", (loader.batch_id,))
-            written = cur.fetchone()[0]
-            cur.execute("""INSERT INTO dwh.erp_ingestion_registry(file_name,file_checksum,entity_type,source_system,batch_id,
-                row_count,valid_count,rejected_count,status) VALUES (%s,%s,%s,%s,%s,%s,%s,0,'SUCCESS')""",
-                (body.name,digest,kind,loader.source_system,loader.batch_id,len(rows),len(clean)))
-            event_col = dict(orders="po_date", shipments="ship_date", inventory="date", demand="date").get(kind)
-            event_day = max(clean[event_col]) if event_col else None
-            cur.execute("""INSERT INTO serving.feed_ingestion_health(source,last_success_at,status,received,accepted,rejected,batch_id,event_max_date)
-                VALUES (%s,now(),'success',%s,%s,0,%s,%s) ON CONFLICT(source) DO UPDATE SET last_success_at=now(),
-                last_attempt_at=now(),status='success',received=excluded.received,accepted=excluded.accepted,rejected=0,
-                batch_id=excluded.batch_id,event_max_date=coalesce(excluded.event_max_date,feed_ingestion_health.event_max_date)""",
-                (kind,len(rows),written,loader.batch_id,event_day))
-        invalidate()
-        return dict(feedback, status="imported", added=added, updated=written-added, batch_id=loader.batch_id)
+        return import_batch(kind, operation, body, user, invalidate)
+
     return router
+
+
+@contextmanager
+def transaction(live):
+    if live:
+        from supplypulse.db import get_engine
+        with get_engine().begin() as tx:
+            yield tx.connection.driver_connection, tx
+    else:
+        with closing(get_connection()) as conn, conn:
+            yield conn, None
+
+
+def import_batch(kind, operation, body, user, invalidate):
+    from supplypulse.streaming.erp import active, checked_day, rescore
+    digest = hashlib.sha256((kind+"\n"+body.content).encode()).hexdigest()
+    loader = ERPLoader(source_system="warehouse_csv_"+user.user)
+    try:
+        rows, clean, result = parse_file(body, kind, loader)
+    except (ValueError, csv.Error, KeyError) as exc:
+        raise HTTPException(422, str(exc)) from exc
+    feedback = dict(total=len(rows), preview=rows[:8], rejected=result.rejected_count,
+                    duplicates=result.duplicate_count, errors=result.errors[:12])
+    if result.errors or result.rejected_count:
+        return dict(feedback, status="invalid")
+    table = TABLES[kind]
+    keys = NATURAL_KEYS[kind]
+    payload = clean.to_json(orient="records", date_format="iso")
+    source = f"json_populate_recordset(NULL::dwh.{table}, %s::json)"
+    with transaction(active()) as (conn, tx), conn.cursor() as cur:
+        saving = operation == "save"
+        if not saving and tx is not None:
+            checked_day(tx,kind,clean)
+        if saving:
+            cur.execute("SELECT pg_advisory_xact_lock(%s)", (int(digest[:15],16),))
+            cur.execute("SELECT batch_id FROM dwh.erp_ingestion_registry WHERE file_checksum=%s AND status='SUCCESS'", (digest,))
+            previous = cur.fetchone()
+            if previous:
+                return dict(feedback, status="already imported", added=0, updated=0, batch_id=previous[0])
+            if tx is not None:
+                day=checked_day(tx,kind,clean)
+                if kind=="inventory":
+                    for idx,r in clean.iterrows():
+                        cur.execute("""SELECT on_order,reorder_point,avg_daily_usage FROM dwh.fact_inventory_daily
+                            WHERE date=%s AND component_id=%s AND warehouse_id=%s""",(day,r.component_id,r.warehouse_id))
+                        for col,value in zip(("on_order","reorder_point","avg_daily_usage"),cur.fetchone()):
+                            if col not in rows[0]:
+                                clean.loc[idx,col]=value
+            cur.execute(f"LOCK TABLE dwh.{table} IN SHARE ROW EXCLUSIVE MODE")
+        refs = {"orders": [("supplier_id","dim_supplier"),("warehouse_id","dim_warehouse"),("component_id","dim_component")],
+                "shipments": [("order_id","fact_orders")],
+                "inventory": [("warehouse_id","dim_warehouse"),("component_id","dim_component")],
+                "demand": [("warehouse_id","dim_warehouse"),("component_id","dim_component")]}
+        for key, master in refs.get(kind, []):
+            cur.execute(f"SELECT DISTINCT src.{key} FROM {source} src LEFT JOIN dwh.{master} ref USING({key}) "
+                        f"WHERE ref.{key} IS NULL LIMIT 8", (payload,))
+            unknown = [r[0] for r in cur.fetchall()]
+            if unknown:
+                raise HTTPException(422, f"Unknown {key}: {', '.join(unknown)}")
+        if kind in ("orders","shipments"):
+            identity = ["supplier_id","warehouse_id","component_id"] if kind == "orders" else ["order_id"]
+            matches = " OR ".join(f"src.{col} IS DISTINCT FROM dst.{col}" for col in identity)
+            cur.execute(f"SELECT src.{keys[0]} FROM {source} src JOIN dwh.{table} dst USING({keys[0]}) "
+                        f"WHERE {matches} LIMIT 1",(payload,))
+            bad = cur.fetchone()
+            if bad:
+                raise HTTPException(422, f"{bad[0]} already belongs to a different order, supplier or stockpoint.")
+        if not saving:
+            return dict(feedback, status="ready")
+        joined = ", ".join(keys)
+        cur.execute(f"SELECT count(*) FROM (SELECT DISTINCT {joined} FROM {source}) src "
+                    f"LEFT JOIN dwh.{table} dst USING({joined}) WHERE dst.{keys[0]} IS NULL", (payload,))
+        added = cur.fetchone()[0]
+        loader._upsert_to_db(kind, clean, connection=conn)
+        cur.execute(f"SELECT count(*) FROM dwh.{table} WHERE batch_id=%s", (loader.batch_id,))
+        written = cur.fetchone()[0]
+        cur.execute("""INSERT INTO dwh.erp_ingestion_registry(file_name,file_checksum,entity_type,source_system,batch_id,
+            row_count,valid_count,rejected_count,status) VALUES (%s,%s,%s,%s,%s,%s,%s,0,'SUCCESS')""",
+            (body.name,digest,kind,loader.source_system,loader.batch_id,len(rows),len(clean)))
+        event_col = dict(orders="po_date", shipments="ship_date", inventory="date", demand="date").get(kind)
+        event_day = max(clean[event_col]) if event_col else None
+        cur.execute("""INSERT INTO serving.feed_ingestion_health(source,last_success_at,status,received,accepted,rejected,batch_id,event_max_date)
+            VALUES (%s,now(),'success',%s,%s,0,%s,%s) ON CONFLICT(source) DO UPDATE SET last_success_at=now(),
+            last_attempt_at=now(),status='success',received=excluded.received,accepted=excluded.accepted,rejected=0,
+            batch_id=excluded.batch_id,event_max_date=coalesce(excluded.event_max_date,feed_ingestion_health.event_max_date)""",
+            (kind,len(rows),written,loader.batch_id,event_day))
+        if tx is not None and written:
+            rescore(tx,day)
+    invalidate()
+    return dict(feedback, status="imported", added=added, updated=written-added, batch_id=loader.batch_id)

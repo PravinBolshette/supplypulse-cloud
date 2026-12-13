@@ -1,9 +1,13 @@
 # Local demonstration only. Build the base API image first.
 x-stream: &stream
+  ERP_SALES: ${ERP_SALES:-false}
+  CONTINUOUS_ENABLED: ${CONTINUOUS_ENABLED:-false}
+  STREAM_MODE: ${STREAM_MODE:-snapshot}
   STREAMING_ENABLED: "true"
   POSTGRES_DB: ${POSTGRES_DB:?Select a dedicated supplypulse_demo_stream database}
 x-worker: &worker
   profiles: [kafka]
+  restart: on-failure
   stop_grace_period: 60s
   build: {context: ., dockerfile: docker/Dockerfile.kafka}
   depends_on:
@@ -29,6 +33,33 @@ services:
     environment: *stream
   dashboard:
     environment: *stream
+  worker:
+    environment: *stream
+  integrations:
+    profiles: [continuous]
+    image: supplypulse-api:latest
+    pull_policy: never
+    restart: unless-stopped
+    command: ["python", "-m", "supplypulse.streaming.continuous"]
+    depends_on:
+      api: {condition: service_healthy}
+    environment:
+      <<: *env
+      PUBLIC_SYNC: ${PUBLIC_SYNC:-false}
+    volumes:
+      - ./data:/app/data:ro
+      - ${ERP_DROP_DIR:-./data/erp}:/app/data/erp:ro
+  synthetic-erp:
+    profiles: [sales]
+    image: supplypulse-api:latest
+    pull_policy: never
+    restart: unless-stopped
+    command: ["python", "-c", "from supplypulse.streaming.erp import send_sales; send_sales()"]
+    depends_on:
+      api: {condition: service_healthy}
+    environment:
+      ERP_API_URL: http://api:8000
+      API_TOKEN: ${API_TOKEN:-}
   kafka-storage:
     profiles: [kafka]
     image: apache/kafka:3.9.1

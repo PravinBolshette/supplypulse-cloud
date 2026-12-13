@@ -3,7 +3,7 @@
 from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy import text
 
-from supplypulse.streaming.control import enabled, toggle
+from supplypulse.streaming.control import enabled, factory_mode, toggle
 
 
 def metrics(conn):
@@ -49,10 +49,14 @@ def router(engine, require):
             return {"enabled": False}
         with engine.connect() as conn:
             result = metrics(conn)
+            if factory_mode():
+                result.update(mode="factory", business_date=conn.scalar(text("SELECT max(date) FROM dwh.fact_inventory_daily")))
             rows = conn.execute(
                 text("""SELECT * FROM (SELECT topic,event_type,entity_id,event_timestamp,processed_at,
                 processing_status,error_message,details,row_number() OVER(PARTITION BY topic ORDER BY processed_at DESC) AS n
-                FROM serving.processed_events) r WHERE n<=3 ORDER BY processed_at DESC""")
+                FROM serving.processed_events WHERE (topic LIKE 'factory-days-%')=:factory)
+                r WHERE n<=3 ORDER BY processed_at DESC"""),
+                {"factory": factory_mode()},
             ).mappings()
             return dict(result, enabled=True, recent=[dict(r) for r in rows])
 

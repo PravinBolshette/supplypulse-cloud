@@ -2,6 +2,56 @@
 
 This is a local exercise with a **writable practice database**. Use the packaged case and models. A stream changes operational rows on the simulated day, so keep it separate from your normal planner workspace. Use Docker Desktop with Linux containers. Run these PowerShell commands from the repository root. Follow README steps 1–2 to prepare the local demo .env first. Keep the same Compose project name that owns your existing postgres container.
 
+For automatic updates across planner pages, ERP sales and optional public feeds, use the [continuous workspace guide](CONTINUOUS.md). The two modes below work without those extra services.
+
+## Simulated factory
+
+Choose this mode for a moving operating date. The default `snapshot` mode below changes one observation at a time on the same date. Use a separate database for each mode. The commands below assume the demo settings in README steps 1–2. Pause any existing simulation and let its consumer catch up first. Switching Compose services will briefly interrupt local users.
+
+**First installation only** from PowerShell in the repository root
+
+```powershell
+docker compose up -d --wait postgres
+docker compose exec -T postgres createdb -U supplypulse supplypulse_demo_streamfactory
+$env:POSTGRES_DB='supplypulse_demo_streamfactory'
+$env:COMPOSE_FILE='docker-compose.yml;docker-compose.kafka.yml'
+$env:COMPOSE_PROFILES='app,kafka'
+$env:STREAM_MODE='factory'
+docker compose build api dashboard worker
+docker compose build stream-producer stream-consumer
+docker compose run --rm --no-deps api python -m alembic upgrade head
+docker compose run --rm --no-deps api python scripts/restore_jury_demo.py
+docker compose run --rm --no-deps api python scripts/restore_industry_case.py
+docker compose run --rm --no-deps api python scripts/expand_synthetic_portfolio.py
+```
+
+Stop at any failed step. Never restore over an existing workspace. These commands install the 61-supplier portfolio. The broker stores each database's day events on a separate topic.
+
+**Start or resume** in PowerShell
+
+```powershell
+$env:POSTGRES_DB='supplypulse_demo_streamfactory'
+$env:COMPOSE_FILE='docker-compose.yml;docker-compose.kafka.yml'
+$env:COMPOSE_PROFILES='app,kafka'
+$env:STREAM_MODE='factory'
+$env:STREAM_COUNT='3'
+$env:STREAM_INTERVAL='30'
+docker compose up -d --wait api worker dashboard stream-producer stream-consumer
+```
+
+1. Open [SupplyPulse](http://localhost:8050/login) as an administrator. In a second browser profile, sign in as a planner and open **Overview**.
+2. As administrator, go to **Data Health → Real-Time Event Monitoring**. Wait for **Simulated factory** and **Consumer listening**, then click **Start simulator**. Three days run and the producer pauses. Start again for three more. Set `STREAM_COUNT` to `0` and repeat the startup command for continuous operation.
+3. The planner's Overview refreshes automatically. In Data Health expand **Stock movements** and select a component to inspect its warehouse. Reopen other pages to see the latest completed date. Pause and wait for zero lag before entering a delivery manually. Use **Stop simulator** to pause generation. An event already sent can still finish.
+4. Return to your original workspace using [Stop or switch back](#stop-or-switch-back). Clear the factory environment variables as shown there.
+
+### What a day means
+
+Each day advances the synthetic calendar by one date, including weekends. A shipment may arrive on its promised date or 1, 2 or 4 days late. Overdue shipments whose simulated arrival has passed are received on the first day. Outstanding partial orders without a shipment are dispatched again. An expired promise gets a simulated shipment ETA seven days after dispatch. The original purchase promise stays in history.
+
+Daily demand varies around the stored usage rate, with occasional spikes. Closing stock equals opening stock plus receipts minus units used. The simulator records unmet demand separately and never consumes more than is available. It compares closing stock plus outstanding orders with the higher of the reorder point and safety stock plus lead-time demand. At or below this level, it orders enough to reach that level plus seven days of usage. The primary supplier dispatches the order the next day.
+
+The consumer saves each day, its scores, forecast and alert changes together. Replayed events cannot apply the same day twice. On failure the transaction rolls back and the simulator pauses. Review consumer logs before restarting. Risk uses the saved predictors and rules. The 30-day demand forecast averages each weekday over the last 28 days. Model training, validation reports, public feeds and the executive briefing have separate schedules. These are synthetic assumptions for testing, with no company ERP connection.
+
 ## First installation
 
 Use a new database name starting with `supplypulse_demo_stream`. Verify that `supplypulse` is the configured PostgreSQL username or substitute yours. Stop if a command fails. Skip database creation and restores when returning to an installed database.
@@ -53,6 +103,7 @@ Pause the simulator, wait for zero lag, then run these in the overlay shell.
 ```powershell
 docker compose stop stream-producer stream-consumer kafka dashboard api worker
 Remove-Item Env:COMPOSE_FILE,Env:COMPOSE_PROFILES,Env:POSTGRES_DB
+Remove-Item Env:STREAM_MODE,Env:STREAM_COUNT,Env:STREAM_INTERVAL -ErrorAction SilentlyContinue
 docker compose --profile app up -d --wait api dashboard
 ```
 

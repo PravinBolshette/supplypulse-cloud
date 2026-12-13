@@ -28,6 +28,7 @@ from sqlalchemy import text
 
 from supplypulse import __version__
 from supplypulse.api.actions import build_router
+from supplypulse.api.continuous import router as continuous_router
 from supplypulse.api.operations import build_router as build_operations_router
 from supplypulse.api.overview import CURRENT_RISK_JOIN
 from supplypulse.api.planner_work import build_router as build_planner_work_router
@@ -78,6 +79,21 @@ _inflight_lock = threading.Lock()
 # Thread-safe short-TTL response cache (keyed per engine instance & test isolation)
 _api_cache: dict[str, tuple[float, Any]] = {}
 _api_cache_lock = threading.Lock()
+_report_locks = {"orders": threading.Lock(), "scorecard": threading.Lock()}
+_live_reports = {}
+
+
+def _live_report(key, loader):
+    """Share identical portfolio reports only while their committed database revision matches."""
+    with _report_locks[key.split("-", 1)[0]]:
+        with ENG.connect().execution_options(isolation_level="REPEATABLE READ") as conn, conn.begin():
+            revision = conn.execute(text("SELECT count(*), max(transaction_id) FROM serving.live_changes")).one()
+            saved = _live_reports.get(key)
+            if saved is None or saved[:2] != (id(ENG), tuple(revision)):
+                payload = JSONResponse(loader(conn)).body
+                saved = (id(ENG), tuple(revision), payload)
+                _live_reports[key] = saved
+        return Response(content=saved[2], media_type="application/json")
 
 
 def invalidate_api_cache() -> None:
@@ -329,6 +345,10 @@ _SD = {"obj": None, "t": 0.0}
 
 def scenario_data():
     from supplypulse.risk.scenarios import ScenarioData
+    if stream_api.enabled() or get_settings().environment == "production":
+        # Keep orders, scores, stock and forecast on one committed snapshot.
+        with ENG.connect().execution_options(isolation_level="REPEATABLE READ") as tx:
+            return ScenarioData(tx)
     if _SD["obj"] is None or time.time() - _SD["t"] > 600:
         _SD["obj"], _SD["t"] = ScenarioData(ENG), time.time()
     return _SD["obj"]
@@ -530,7 +550,8 @@ def readiness():
         if exc.detail == "Pipeline outputs are not ready":
             raise
         raise HTTPException(503, "Pipeline outputs are unavailable") from exc
-    return {"status": "ready", "version": __version__, "mode": "historical_demo_outputs"}
+    return {"status": "ready", "version": __version__,
+            "mode": "simulated_factory" if stream_api.factory_mode() else "historical_demo_outputs"}
 
 
 @system_router.get("/version", response_model=VersionResponse)
@@ -973,6 +994,30 @@ def ingest_erp_webhook(
 ):
     """Operational ERP ingestion webhook connector accepting validated entity batches with idempotency and audit registry."""
     from supplypulse.ingestion.erp_loader import ERPLoader, record_registry_entry
+    from supplypulse.streaming.erp import active
+
+    if active():
+        import csv
+        import io
+
+        from supplypulse.api.warehouse_files import CsvFile, import_batch
+        if not records or len(records)>5000 or any(not r or any(isinstance(v,(dict,list)) for v in r.values()) for r in records):
+            raise HTTPException(422,"Send 1–5,000 flat ERP records.")
+        buf=io.StringIO()
+        writer=csv.DictWriter(buf,fieldnames=sorted(set().union(*(r.keys() for r in records))),lineterminator="\n")
+        writer.writeheader()
+        writer.writerows(records)
+        content=buf.getvalue()
+        if len(content)>2_000_000:
+            raise HTTPException(413,"ERP batch exceeds the upload limit.")
+        result=import_batch(entity_type,"save",CsvFile(name=f"webhook_{entity_type}.csv",content=content),
+                            auth_user,invalidate_api_cache)
+        if result["status"]=="invalid":
+            raise HTTPException(422,result["errors"])
+        return dict(status="success" if result["status"]=="imported" else "duplicate",entity_type=entity_type,
+                    total_received=len(records),upserted_count=result["added"]+result["updated"],
+                    duplicate_count=result["duplicates"],rejected_count=0,failed_db_writes=0,errors=[],
+                    batch_id=result["batch_id"],checksum=hashlib.sha256((entity_type+"\n"+content).encode()).hexdigest())
 
     canonical_payload = {
         "entity_type": entity_type,
@@ -1187,7 +1232,7 @@ def suppliers(
               FROM serving.risk_scores_supplier r JOIN dwh.dim_supplier s USING (supplier_id)
               LEFT JOIN serving.risk_scores_supplier p ON p.supplier_id=r.supplier_id AND p.as_of_date=r.as_of_date-7
               WHERE r.as_of_date=:d AND r.score>=:m AND (CAST(:lv AS text) IS NULL OR r.level=:lv)
-              ORDER BY r.score DESC LIMIT :n OFFSET :o""",
+              ORDER BY r.score DESC, r.supplier_id LIMIT :n OFFSET :o""",
            d=d, m=min_score, lv=level, n=actual_limit, o=actual_offset)
 
     response.headers["X-Total-Count"] = str(total_count)
@@ -1267,12 +1312,13 @@ def components(
     d = latest("serving.risk_scores_component")
     df = q("""SELECT r.component_id, c.component_name, c.category, c.criticality, r.score, r.level, r.ml_disruption_prob,
                      r.tti_days, r.warehouse_id, r.primary_supplier_id
-              FROM (SELECT cr.*, s.warehouse_id, s.primary_supplier_id FROM serving.risk_scores_component cr
+              FROM (SELECT DISTINCT ON (cr.component_id,cr.as_of_date) cr.*, s.warehouse_id, s.primary_supplier_id FROM serving.risk_scores_component cr
                     JOIN serving.risk_scores_stockpoint s ON s.component_id=cr.component_id AND s.as_of_date=cr.as_of_date
-                    AND s.score=cr.score) r JOIN dwh.dim_component c USING (component_id)
+                    AND s.score=cr.score WHERE cr.as_of_date=:d
+                    ORDER BY cr.component_id,cr.as_of_date,s.warehouse_id) r JOIN dwh.dim_component c USING (component_id)
               WHERE r.as_of_date=:d AND (CAST(:lv AS text) IS NULL OR r.level=:lv)
                 AND (CAST(:cr AS text) IS NULL OR c.criticality=:cr)
-              ORDER BY r.score DESC LIMIT :n OFFSET :o""",
+              ORDER BY r.score DESC, r.component_id LIMIT :n OFFSET :o""",
            d=d, lv=level, cr=criticality, n=actual_limit, o=actual_offset)
 
     total_df = q("SELECT count(DISTINCT component_id) as cnt FROM serving.risk_scores_component WHERE as_of_date=:d", d=d)
@@ -1339,14 +1385,16 @@ def component_inventory(component_id: str, days: int = Query(120, le=600), auth_
 
 @v1_router.get("/components/{component_id}/forecast")
 def component_forecast(component_id: str, history_days: int = 90, auth_user: UserContext = Depends(require_permission("inventory.read"))):
-    f = q("""SELECT generated_on,forecast_date, yhat, yhat_lower, yhat_upper FROM serving.forecasts WHERE component_id=:c
+    f = q("""SELECT generated_on,forecast_date, yhat, yhat_lower, yhat_upper, model_version FROM serving.forecasts WHERE component_id=:c
              AND generated_on=(SELECT max(generated_on) FROM serving.forecasts WHERE component_id=:c) ORDER BY forecast_date""", c=component_id)
     a = q("""SELECT date, sum(demand_qty) AS demand FROM dwh.fact_demand_daily WHERE component_id=:c
              AND date > (SELECT max(date) FROM dwh.fact_demand_daily) - :n GROUP BY 1 ORDER BY 1""", c=component_id, n=history_days)
     if f.empty:
         raise HTTPException(404, "no forecast for this component")
     m = q("SELECT metrics FROM serving.validation_results WHERE name='demand_forecast'")
+    method = f.pop("model_version").iloc[0] if "model_version" in f else None
     return {"component_id": component_id, "forecast": rec(f), "actual": rec(a),
+            "forecast_method": method,
             "model_quality": m.metrics[0].get("ensemble") if len(m) else None,
             "baseline_quality": m.metrics[0].get("seasonal_naive") if len(m) else None,
             "scope": "all_warehouses", "generated_on": str(f.generated_on.iloc[0])}
@@ -1394,6 +1442,13 @@ def shipment_risk(shipment_id: str, auth_user: UserContext = Depends(require_per
 
 @v1_router.get("/orders/analytics")
 def orders_analytics(months: int = Query(12, le=24), auth_user: UserContext = Depends(require_permission("orders.read"))):
+    from supplypulse.streaming.erp import active
+    if active() and 1 <= months <= 24:
+        return _live_report(f"orders-{months}", lambda conn: _orders_report(months, conn))
+    return _orders_report(months)
+
+
+def _orders_report(months, conn=None):
     # Each lot belongs to its receipt month. Legacy single-lot records store received units on the PO.
     receipts = """WITH lots AS (
         SELECT s.*, count(*) OVER (PARTITION BY s.order_id) AS lot_count FROM dwh.fact_shipments s
@@ -1405,7 +1460,7 @@ def orders_analytics(months: int = Query(12, le=24), auth_user: UserContext = De
                                    AND (SELECT max(date) FROM dwh.fact_inventory_daily)
     )"""
     def aggregate(group_key, extra_join="", order_by="1"):
-        return q(receipts + f""", orders AS (
+        sql = receipts + f""", orders AS (
             SELECT {group_key} AS bucket,r.order_id,max(r.qty_ordered) AS ordered,max(r.unit_price) AS price,
                    CASE WHEN count(r.units)=count(*) THEN sum(r.units) END AS received,
                    max(r.delay_days) AS delay FROM receipts r {extra_join} GROUP BY 1,2
@@ -1415,7 +1470,10 @@ def orders_analytics(months: int = Query(12, le=24), auth_user: UserContext = De
                  round(100*sum(received)::numeric/nullif(sum(ordered) FILTER (WHERE received IS NOT NULL),0),1) AS fill_rate_pct,
                  round(avg(delay)::numeric,2) AS avg_delay_days,
                  CASE WHEN count(received)=count(*) THEN round(sum(received*price)::numeric,0) END AS spend
-          FROM orders GROUP BY bucket ORDER BY {order_by}""", n=months * 30)
+          FROM orders GROUP BY bucket ORDER BY {order_by}"""
+        if conn is not None:
+            return pd.read_sql(text(sql), conn, params={"n": months * 30})
+        return q(sql, n=months * 30)
     monthly = aggregate("date_trunc('month',r.actual_arrival)::date").rename(columns={"bucket":"month"})
     by_sup = aggregate("r.supplier_id", order_by="late_pct DESC NULLS LAST LIMIT 15").rename(columns={"bucket":"supplier_id"})
     by_cat = aggregate("c.category", "JOIN dwh.dim_component c USING(component_id)",
@@ -1786,6 +1844,9 @@ def timeline(entity_type: Literal["component", "supplier"], entity_id: str, days
 def scorecard(auth_user: UserContext = Depends(require_permission("scorecard.read"))):
     """Retrieve Supplier Scorecard KPIs and Portfolio Concentration Analytics (OTIF, CV, HHI, Spend at Risk)."""
     from supplypulse.risk.scorecard import compute_supplier_scorecard
+    from supplypulse.streaming.erp import active
+    if active():
+        return _live_report("scorecard", lambda conn: safe(compute_supplier_scorecard(conn)))
     return _cache_get_or_set("scorecard", 30.0, lambda: safe(compute_supplier_scorecard(ENG)))
 
 
@@ -2247,5 +2308,6 @@ app.include_router(build_operations_router(require_permission), prefix="/v1")
 app.include_router(build_planner_work_router(require_permission, _get_alert_or_404, invalidate_api_cache), prefix="/v1")
 app.include_router(build_warehouse_files_router(require_permission, invalidate_api_cache), prefix="/v1")
 app.include_router(build_planning_router(require_permission, q, rec, latest), prefix="/v1")
+app.include_router(continuous_router(ENG, require_permission), prefix="/v1")
 app.include_router(stream_api.router(ENG, require_permission), prefix="/v1")
 app.include_router(v1_router, prefix="/v1")

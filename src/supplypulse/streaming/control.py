@@ -21,3 +21,18 @@ def toggle(conn, running: bool):
         sent=CASE WHEN :run AND NOT running THEN 0 ELSE sent END"""),
         {"run": running},
     )
+
+
+def factory_mode():
+    return enabled() and os.getenv("STREAM_MODE") == "factory"
+
+
+def sales_pending(conn, day):
+    """Only a committed day explicitly requesting sales can be sent to the external simulator."""
+    return conn.scalar(
+        text("""SELECT EXISTS(SELECT 1 FROM serving.processed_events
+            WHERE event_type='factory.day' AND processing_status='processed'
+              AND details->>'snapshot'=:stamp AND details->>'sales_required'='true')
+            AND NOT EXISTS(SELECT 1 FROM serving.live_imports WHERE kind='sale' AND filename=:ref)"""),
+        dict(stamp=str(day), ref="sales-" + str(day)),
+    )

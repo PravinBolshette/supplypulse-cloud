@@ -83,7 +83,9 @@ def _rescore(conn, p, plan, model=None):
     frame["on_hand"], frame["on_order"] = p["on_hand"], p["on_order"]
     update_inventory_features(frame)
     try:
-        model = model or StockpointModel()
+        from supplypulse.streaming.champion import selected
+
+        model = selected(conn, p["as_of_date"], model or StockpointModel())
         probability = float(model.p_stock(frame)[0])
     except (OSError, ValueError, KeyError, RuntimeError) as exc:
         raise HTTPException(503, "Stockout model unavailable. Delivery was rolled back.") from exc
