@@ -124,6 +124,10 @@ The backup order reduces the expected shortage by **100 valves**. It arrives on 
 | What can we do about it? | **Scenario Lab** compares the current plan, a disruption and a response. **Executive Scorecard** summarizes supplier risk and exposure. |
 | Can I trust the inputs? | **Data Health** shows source dates, gaps and import checks. **Model Validation** compares predictions with recorded outcomes and simpler methods. |
 
+**When will I see another user's changes?** Overview checks for updates every 10 seconds while open. It keeps your applied warehouse and refreshes the cards, priority alerts and any expanded stockpoint table together. Use **Apply and refresh** to change warehouse or check immediately. A delivery can cause a second update when the background scoring job finishes.
+
+**Why does Model Validation show a saved date?** The page can show a dated PortWatch replay and Olist summary while it calculates results from local files. The graphs and seller rows update automatically when ready. Each API worker reuses the historical results until the input files change or the worker restarts. Without the raw files, the page identifies the saved results it can show.
+
 **Why are there more risks than alerts?** The 0–100 component score combines stock levels, days of cover, overdue orders, supplier performance and a model estimate. A score of 74.8 indicates high risk. It does not mean a 74.8% chance of running out. The default component alert requires a score of at least 65 and two or more warning signals on each of two consecutive days. A high score can appear before an alert opens.
 
 **Which suppliers need review?** The starting sample has eight linked suppliers, two at high risk. The optional expansion adds operating records for the remaining 53. **All warehouses** counts each supplier once, even when they serve several warehouses. If a linked supplier lacks a score, the card shows how many still need assessment.

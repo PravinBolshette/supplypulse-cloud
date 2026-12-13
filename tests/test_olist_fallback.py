@@ -62,7 +62,7 @@ def test_packaged_olist_scorecard_shows_dated_aggregates_without_seller_rows(mon
     real_data_track.SUMMARY_PATH.write_text(json.dumps(report), encoding="utf-8")
     result = main.real_data_track()
     assert result == {**aggregate, "source": "packaged_summary", "recorded_at": report["generated_at"]}
-    monkeypatch.setattr(app, "api", lambda path: result if path == "/v1/real-data-track" else {})
+    monkeypatch.setattr(app, "api", lambda path: result if path == "/v1/real-data-track?preview=true" else {})
     page = str(app.page_monitoring({}))
     assert all(text in page for text in ("Packaged benchmark summary", report["generated_at"], "4 sellers evaluated", "47.9%"))
     assert "Individual seller scores are unavailable" in page

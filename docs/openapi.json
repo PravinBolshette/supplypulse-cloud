@@ -5190,9 +5190,19 @@
     "/v1/backtest": {
       "get": {
         "summary": "Real Event Backtest",
-        "description": "Retrieve historical real-event backtests (Red Sea 2023-2024 and Covid Port Congestion).",
+        "description": "Return the historical replay, or a fast dated preview while raw files need processing.",
         "operationId": "real_event_backtest_v1_backtest_get",
         "parameters": [
+          {
+            "name": "preview",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "boolean",
+              "default": false,
+              "title": "Preview"
+            }
+          },
           {
             "name": "x-api-token",
             "in": "header",
@@ -5267,7 +5277,7 @@
     "/v1/real-data-track": {
       "get": {
         "summary": "Real Data Track",
-        "description": "Retrieve real non-synthetic supplier scorecard results on Olist logistics orders.",
+        "description": "Preview and reuse only the default Olist report. Custom queries always use their own parameters.",
         "operationId": "real_data_track_v1_real_data_track_get",
         "parameters": [
           {
@@ -5288,6 +5298,16 @@
               "type": "integer",
               "default": 100,
               "title": "Limit"
+            }
+          },
+          {
+            "name": "preview",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "boolean",
+              "default": false,
+              "title": "Preview"
             }
           },
           {

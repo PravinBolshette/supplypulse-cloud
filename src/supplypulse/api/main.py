@@ -1898,49 +1898,55 @@ def model_monitoring(auth_user: UserContext = Depends(require_permission("monito
 
 
 @v1_router.get("/backtest")
-def real_event_backtest(auth_user: UserContext = Depends(require_permission("monitoring.read"))):
-    """Retrieve historical real-event backtests (Red Sea 2023-2024 and Covid Port Congestion)."""
+def real_event_backtest(auth_user: UserContext = Depends(require_permission("monitoring.read")), preview: bool = False):
+    """Return the historical replay, or a fast dated preview while raw files need processing."""
+    from supplypulse.api.benchmarks import portwatch
     from supplypulse.risk.backtest import run_all_backtests
 
-    def load():
-        try:
-            return {**safe(run_all_backtests()), "source": "raw_files"}
-        except FileNotFoundError:
-            return saved_validation("historical_backtests") or {
-                "status": "unavailable", "message": "PortWatch source files and saved replay results are unavailable."
-            }
+    def saved():
+        return saved_validation("historical_backtests") or {
+            "status": "unavailable", "message": "PortWatch source files and saved replay results are unavailable."
+        }
 
-    return _cache_get_or_set("backtest", 60.0, load)
+    return portwatch.read(lambda: {**safe(run_all_backtests()), "source": "raw_files"}, saved, preview)
 
 
 @v1_router.get("/real-data-track")
-def real_data_track(min_orders: int = 5, limit: int = 100, auth_user: UserContext = Depends(require_permission("monitoring.read"))):
-    """Retrieve real non-synthetic supplier scorecard results on Olist logistics orders."""
+def real_data_track(min_orders: int = 5, limit: int = 100,
+                    auth_user: UserContext = Depends(require_permission("monitoring.read")), preview: bool = False):
+    """Preview and reuse only the default Olist report. Custom queries always use their own parameters."""
+    from supplypulse.api.benchmarks import olist
     from supplypulse.models.real_data_track import packaged_seller_benchmark, score_olist_sellers
 
-    def load():
-        try:
-            return {**safe(score_olist_sellers(min_orders=min_orders, limit=limit)), "source": "raw_olist"}
-        except FileNotFoundError:
-            if (min_orders, limit) == (5, 100):
-                from supplypulse.models.real_data_track import SUMMARY_PATH
-                corrected = SUMMARY_PATH.with_name("olist_seller_scorecard.json")
-                if corrected.is_file():
-                    return json.loads(corrected.read_text(encoding="utf-8"))
-                saved = saved_validation("olist_real_data_track")
-                if saved is not None and (saved.get("total_sellers_evaluated") is not None or saved.get("sellers_scored") == 0):
-                    return saved
-                public = saved_validation("public_benchmarks") or {}
-                scorecard = public.get("olist_real_seller_scorecard")
-                if isinstance(scorecard, dict) and (scorecard.get("total_sellers_evaluated") is not None or scorecard.get("sellers_scored") == 0):
-                    return {**scorecard, "source": public["source"], "recorded_at": public["recorded_at"]}
-                archived = packaged_seller_benchmark()
-                if archived:
-                    return archived
-            return {"status": "unavailable", "source": "unavailable",
-                    "detail": "Olist order files and a saved benchmark for these parameters are unavailable."}
+    def calculate():
+        return {**safe(score_olist_sellers(min_orders=min_orders, limit=limit)), "source": "raw_olist"}
 
-    return _cache_get_or_set(f"real_data_track:{min_orders}:{limit}", 60.0, load)
+    unavailable = {"status": "unavailable", "source": "unavailable",
+                   "detail": "Olist order files and a saved benchmark for these parameters are unavailable."}
+    if (min_orders, limit) != (5, 100):
+        try:
+            return calculate()
+        except FileNotFoundError:
+            return unavailable
+
+    def saved():
+        from supplypulse.models.real_data_track import SUMMARY_PATH
+        corrected = SUMMARY_PATH.with_name("olist_seller_scorecard.json")
+        if corrected.is_file():
+            return json.loads(corrected.read_text(encoding="utf-8"))
+        saved = saved_validation("olist_real_data_track")
+        if saved is not None and (saved.get("total_sellers_evaluated") is not None or saved.get("sellers_scored") == 0):
+            return saved
+        public = saved_validation("public_benchmarks") or {}
+        scorecard = public.get("olist_real_seller_scorecard")
+        if isinstance(scorecard, dict) and (scorecard.get("total_sellers_evaluated") is not None or scorecard.get("sellers_scored") == 0):
+            return {**scorecard, "source": public["source"], "recorded_at": public["recorded_at"]}
+        archived = packaged_seller_benchmark()
+        if archived:
+            return archived
+        return unavailable
+
+    return olist.read(calculate, saved, preview)
 
 
 @v1_router.get("/ports/status")

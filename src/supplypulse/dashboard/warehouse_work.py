@@ -85,12 +85,16 @@ def fingerprint(kind, contents):
     return hashlib.sha256((kind+contents).encode()).hexdigest()
 
 
+def stockpoint_detail(api, scope):
+    return stockpoint_rows(api(planning.url("/v1/overview/stockpoints", **scope)))
+
+
 def register(app,api):
     @app.callback(Output("stockpoint-panel","children"),Input("stockpoint-count","n_clicks"),State("stockpoint-scope","data"),prevent_initial_call=True)
     def stockpoints(clicks,scope):
         if not clicks or clicks % 2 == 0:
             return []
-        return stockpoint_rows(api(planning.url("/v1/overview/stockpoints",**scope)))
+        return stockpoint_detail(api, scope)
 
     @app.callback(Output("claim-message","children"),Output("alerts-refresh-trigger","data",allow_duplicate=True),
                   Input("claim-alert","n_clicks"),State("decision-case-id","data"),State("alert-pick","value"),
