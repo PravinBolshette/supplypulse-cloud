@@ -110,8 +110,9 @@ def register(app, api, session_user):
             return None
         return queue(api("/v1/proposals"), profile["role"] != "planner")
 
-    @app.callback(Output("proposal-notice", "children"), Input("proposal-notice-poll", "n_intervals"))
-    def notify(_):
+    @app.callback(Output("proposal-notice", "children"), Input("proposal-notice-poll", "n_intervals"),
+                  Input("live-render", "data", allow_optional=True))
+    def notify(_, _live=None):
         profile = session_user() or {}
         manager = profile.get("role") in ("manager", "admin")
         result = api("/v1/proposals")

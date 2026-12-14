@@ -34,7 +34,13 @@ LIMITS = {
 
 
 def fetch(url, **params):
-    response = requests.get(url, params=params, timeout=(5, 22))
+    try:
+        response = requests.get(url, params=params, timeout=(5, 22))
+    except requests.ReadTimeout:
+        # The LPI query can take longer when World Bank builds a fresh result.
+        if not url.startswith("https://api.worldbank.org/"):
+            raise
+        response = requests.get(url, params=params, timeout=(5, 60))
     response.raise_for_status()
     if len(response.content) > 12_000_000:
         raise ValueError("Oversized public response")
@@ -79,6 +85,10 @@ def weather(locations, today, days=30):
 class PortWatchRateLimit(ValueError):
     """ArcGIS may return a quota error in an HTTP 200 response."""
 
+    def __init__(self, message="PortWatch quota exceeded", wait=65):
+        super().__init__(message)
+        self.wait = wait
+
 
 def ports(ids, choke, days=1):
     field = "n_total" if choke else "portcalls"
@@ -99,14 +109,20 @@ def ports(ids, choke, days=1):
     for start in range(0, len(ids), size):
         group = ids[start : start + size]
         clause = "portid IN (" + ",".join("'" + p + "'" for p in group) + f") AND date BETWEEN '{since}' AND '{today}'"
-        data = fetch(
-            url,
-            where=clause,
-            outFields="portid,date," + field,
-            resultRecordCount=len(group) * per_id,
-            returnGeometry="false",
-            f="json",
-        ).json()
+        try:
+            data = fetch(
+                url,
+                where=clause,
+                outFields="portid,date," + field,
+                resultRecordCount=len(group) * per_id,
+                returnGeometry="false",
+                f="json",
+            ).json()
+        except requests.HTTPError as exc:
+            if exc.response is not None and exc.response.status_code == 429:
+                delay = exc.response.headers.get("Retry-After", "")
+                raise PortWatchRateLimit(wait=max(65, int(delay)) if delay.isdigit() else 65) from exc
+            raise
         if data.get("error"):
             if isinstance(data["error"], dict) and data["error"].get("code") == 429:
                 raise PortWatchRateLimit("PortWatch quota exceeded")
@@ -263,9 +279,11 @@ def refresh(engine, force=False, *, archive_only=False):
         try:
             try:
                 history = tasks[name]()
-            except PortWatchRateLimit:
+            except PortWatchRateLimit as error:
                 # Allow one quota window to pass. Persistent failures stay visible.
-                time.sleep(65)
+                if error.wait > 120:
+                    raise
+                time.sleep(error.wait)
                 history = tasks[name]()
             rows = latest(history)
             observed = max(date.fromisoformat(r["day"]) for r in rows)
@@ -326,10 +344,11 @@ def apply_available(conn, day):
         .mappings()
         .all()
     )
+    total = 0
     for src in sources:
         written = 0
         for row in src.records:
-            if (day - date.fromisoformat(row["day"])).days > LIMITS[src.name]:
+            if not 0 <= (day - date.fromisoformat(row["day"])).days <= LIMITS[src.name]:
                 continue
             p = dict(row, known=src.eligible, name=src.name)
             if src.name == "Weather":
@@ -358,8 +377,47 @@ def apply_available(conn, day):
             else:
                 sql = """INSERT INTO dwh.fact_indicators(country_iso3,indicator_code,record_date,available_date,value,source)
                     VALUES (:country,:code,:day,:known,:value,:name)"""
-            written += conn.execute(text(sql + " ON CONFLICT DO NOTHING"), dict(p, fetched=src.succeeded_at)).rowcount
+            # Correct a revised measurement on the day it became known. Never
+            # rewrite earlier days' inputs with a later publication.
+            conflict = " ON CONFLICT DO NOTHING"
+            if src.name == "Weather":
+                conflict = """ ON CONFLICT (record_date,location_id) DO UPDATE SET
+                    precip_mm=excluded.precip_mm,wind_kmh=excluded.wind_kmh,temp_c=excluded.temp_c,
+                    severe_weather_flag=excluded.severe_weather_flag, fetched_at=excluded.fetched_at
+                    WHERE fact_weather_daily.available_date=excluded.available_date
+                      AND fact_weather_daily.source=excluded.source
+                      AND (fact_weather_daily.precip_mm,fact_weather_daily.wind_kmh,fact_weather_daily.temp_c,
+                           fact_weather_daily.severe_weather_flag) IS DISTINCT FROM
+                          (excluded.precip_mm,excluded.wind_kmh,excluded.temp_c,excluded.severe_weather_flag)"""
+            elif src.name.startswith("PortWatch"):
+                conflict = """ ON CONFLICT (record_date,port_or_chokepoint_id) DO UPDATE SET
+                    transit_calls=excluded.transit_calls,pct_vs_baseline=excluded.pct_vs_baseline,
+                    fetched_at=excluded.fetched_at
+                    WHERE fact_port_activity.available_date=excluded.available_date
+                      AND fact_port_activity.source=excluded.source
+                      AND (fact_port_activity.transit_calls,fact_port_activity.pct_vs_baseline)
+                          IS DISTINCT FROM (excluded.transit_calls,excluded.pct_vs_baseline)"""
+            written += conn.execute(text(sql + conflict), dict(p, fetched=src.succeeded_at)).rowcount
+        total += written
         conn.execute(
             text("UPDATE serving.live_sources SET applied=:day,applied_count=:n WHERE name=:name"),
             dict(day=day, n=written, name=src.name),
         )
+    return total
+
+
+def apply_ready(engine):
+    """Drain committed publications even when the simulator is paused or a fetch failed."""
+    from supplypulse.streaming.erp import active, rescore
+
+    if not active():
+        return
+    with engine.begin() as conn:
+        if not conn.scalar(text("""SELECT EXISTS(SELECT 1 FROM serving.live_sources
+            WHERE applied IS NULL AND status='ready' AND name<>'News'
+            AND eligible <= (SELECT max(date) FROM dwh.fact_inventory_daily))""")):
+            return
+        conn.execute(text("SELECT pg_advisory_xact_lock(7823462)"))
+        day = conn.scalar(text("SELECT max(date) FROM dwh.fact_inventory_daily"))
+        if day and apply_available(conn, day):
+            return rescore(conn, day)

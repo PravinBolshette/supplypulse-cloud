@@ -58,7 +58,7 @@ def alert_tools(alert, can_edit, api):
             html.Div(id="promise-message",role="status"),
             html.Button("Refresh receipts",id="promise-refresh",n_clicks=0,className="sp-btn sp-btn-outline"),
             html.Div(promise_summary(api(f"/v1/alerts/{aid}/promises")),id="promise-results")
-        ],className="planner-panel")
+        ],id="commitment-editor",className="planner-panel")
     return html.Div([claim,panel])
 
 
@@ -133,8 +133,9 @@ def register(app,api):
 
     @app.callback(Output("import-preview","children"),Output("import-verified","data"),Output("import-save","disabled"),
                   Input("import-kind","value"),Input("import-upload","contents"),Input("import-day","data",allow_optional=True),
+                  Input("live-render","data",allow_optional=True),
                   State("import-upload","filename"))
-    def preview(kind,contents,day,name):
+    def preview(kind,contents,day,signal,name):
         if not contents:
             return "Choose a UTF-8 CSV or Excel workbook containing up to 5,000 rows.",None,True
         try:

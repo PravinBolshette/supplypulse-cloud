@@ -95,7 +95,8 @@ def load_inputs(eng) -> dict[str, pd.DataFrame]:
                 "FROM dwh.fact_weather_daily", parse_dates=["available_date"])
     d["link"] = q("SELECT entity_type, entity_id, weather_location_id FROM dwh.dim_location_link")
     d["port"] = q("SELECT a.port_or_chokepoint_id AS pid, a.available_date, a.pct_vs_baseline "
-                  "FROM dwh.fact_port_activity a WHERE a.pct_vs_baseline IS NOT NULL",
+                  "FROM dwh.fact_port_activity a WHERE a.pct_vs_baseline IS NOT NULL "
+                  "ORDER BY a.available_date, a.record_date",
                   parse_dates=["available_date"])
     d["pdim"] = q("SELECT port_or_chokepoint_id AS pid, name, kind, synthetic_port_name "
                   "FROM dwh.dim_port_chokepoint")
@@ -221,6 +222,18 @@ def delivery_metrics(ship, sids, D, open_o):
     return f
 
 
+def origin_port_ids(pdim):
+    """The compact directory stores PortWatch names without the synthetic aliases."""
+    from supplypulse.ingestion.portwatch_loader import PORT_MAP
+
+    mapping = {r.synthetic_port_name: r.pid for r in pdim.itertuples() if r.synthetic_port_name}
+    names = {r.name: r.pid for r in pdim.itertuples() if r.kind == "port"}
+    for alias, (label, _) in PORT_MAP.items():
+        if label in names:
+            mapping.setdefault(alias, names[label])
+    return mapping
+
+
 def build_supplier_features(d: dict, D: pd.DatetimeIndex, open_o: pd.DataFrame) -> pd.DataFrame:
     ship, sup = d["ship"], d["sup"]
     sids = sup.supplier_id.tolist()
@@ -251,7 +264,7 @@ def build_supplier_features(d: dict, D: pd.DatetimeIndex, open_o: pd.DataFrame) 
     port = _ffill_limit(port.reindex(D), FFILL_LIMIT, 0.0)
     pdim = d["pdim"]
     name2id = dict(zip(pdim.name, pdim.pid))
-    synth2id = {r.synthetic_port_name: r.pid for r in pdim.itertuples() if r.synthetic_port_name}
+    synth2id = origin_port_ids(pdim)
     origin_pid = {
         s: (synth2id.get(COUNTRIES[c][4]) if c in COUNTRIES else None)
         for s, c in zip(sup.supplier_id, sup.country_iso3)

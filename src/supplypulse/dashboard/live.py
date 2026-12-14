@@ -12,6 +12,7 @@ def display(user, page, body):
     return html.Div(
         [
             dcc.Store(id="live-signal"),
+            dcc.Store(id="live-push"),
             dcc.Store(id="import-day"),
             dcc.Store(id="live-render"),
             dcc.Store(id="live-seen"),
@@ -19,7 +20,6 @@ def display(user, page, body):
             html.Div(
                 [
                     html.Div(id="live-notifications", role="status"),
-                    html.Div(id="live-edit-warning", role="status"),
                     html.Details(
                         [
                             html.Summary("Inspect earlier stock and risk scores"),
@@ -103,7 +103,9 @@ def health(api, training=False):
     links = []
     for row in data["sources"]:
         state = row["status"]
-        if state == "error":
+        if state == "error" and row.get("reason") == "PortWatchRateLimit":
+            state = "PortWatch request limit reached. Retries run when public sync is enabled."
+        elif state == "error":
             state = "Failed · " + str(row["reason"])
         elif row["name"] == "News":
             state = "Context only" if state == "ready" else state
@@ -124,8 +126,10 @@ def health(api, training=False):
                 row["attempted_at"][:19],
             ]
         )
-        for item in row["headlines"]:
-            if item["url"].startswith("https://news.google.com/"):
+        for item in row.get("headlines") or []:
+            if (isinstance(item, dict) and isinstance(item.get("url"), str)
+                    and item["url"].startswith("https://news.google.com/")
+                    and isinstance(item.get("day"), str) and isinstance(item.get("title"), str)):
                 links.append(
                     html.Li(
                         html.A(item["day"] + " · " + item["title"], href=item["url"], target="_blank", rel="noopener noreferrer")
@@ -167,12 +171,18 @@ def health(api, training=False):
 
 
 def register(app, api, profile, pages):
-    @app.callback(Output("live-signal", "data"), Output("live-notifications", "children"), Input("live-clock", "n_intervals"))
-    def pulse(_):
+    from supplypulse.dashboard import notifications
+
+    notifications.register(app.server, profile)
+
+    @app.callback(Output("live-signal", "data"), Output("live-notifications", "children"),
+                  Input("live-clock", "n_intervals"), Input("live-push", "data"))
+    def pulse(_, push):
         data = api("/v1/continuous/status")
         if "_error" in data:
             return no_update, "Live updates interrupted. Retrying…"
-        notices = [html.Span("Operating date " + data["day"] + " · Checking for updates every 6 seconds")]
+        mode = "Live updates connected" if push and push.get("online") else "Checking for updates every 6 seconds"
+        notices = [html.Span("Operating date " + data["day"] + " · " + mode)]
         if data.get("pending"):
             notices.append(html.Span(" · Waiting for the synthetic ERP sales batch"))
         if data["critical"]:
@@ -187,21 +197,11 @@ def register(app, api, profile, pages):
     app.clientside_callback(
         """function(signal, seen) {
             const skip=window.dash_clientside.no_update;
-            if (!signal || signal.version === seen) return [skip,skip,skip];
-            const page=document.querySelector('#live-page');
-            if (!page) return [skip,skip,skip];
-            const editing=page.querySelector('textarea:focus, input:focus, [contenteditable=true]:focus') ||
-                [...page.querySelectorAll('textarea,input')].some(i=>i.value && i.closest('#alert-detail, #record-decision, #stock-body') &&
-                    !['hidden','checkbox','radio'].includes(i.type) && !i.closest('[role=combobox], .dash-dropdown') &&
-                    (i.dataset.edited==='yes' || i.tagName==='TEXTAREA')) ||
-                page.querySelector('#bulk-ack-ids input:checked') ||
-                [...page.querySelectorAll('.dash-filter input')].some(i=>i.dataset.edited==='yes' && i.value);
-            if (editing && seen) return [skip,skip,'New data available. Finish or clear your entry to refresh this view.'];
-            return [seen ? signal : skip,signal.version,''];
+            if (!signal || signal.version === seen) return [skip,skip];
+            return [seen ? signal : skip,signal.version];
         }""",
         Output("live-render", "data"),
         Output("live-seen", "data"),
-        Output("live-edit-warning", "children"),
         Input("live-signal", "data"),
         State("live-seen", "data"),
     )

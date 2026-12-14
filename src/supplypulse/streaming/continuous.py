@@ -3,6 +3,7 @@
 import json
 import logging
 import os
+import select
 import time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import timedelta
@@ -16,7 +17,7 @@ from supplypulse.models.monitoring import MONITORED_FEATURES, calculate_psi, run
 from supplypulse.streaming.briefing import refresh_briefing
 from supplypulse.streaming.control import sales_pending
 from supplypulse.streaming.erp import active, files
-from supplypulse.streaming.public import refresh
+from supplypulse.streaming.public import apply_ready, refresh
 
 log = logging.getLogger("continuous")
 
@@ -169,20 +170,22 @@ def main():
     if not active():
         raise SystemExit("Requires the isolated continuous factory workspace")
     engine = get_engine()
-    with engine.connect() as lock, ThreadPoolExecutor(4) as pool:
+    with engine.connect() as lock, ThreadPoolExecutor(5) as pool:
         if not lock.scalar(text("SELECT pg_try_advisory_lock(7823464)")) or not lock.scalar(
             text("""
                 SELECT EXISTS(SELECT 1 FROM dwh.erp_ingestion_registry WHERE source_system='synthetic_demo_restore'
                     AND entity_type='demo_snapshot' AND status='SUCCESS')""")
         ):
             raise SystemExit("Restore a dedicated simulation and start only one integration process")
+        lock.execute(text("LISTEN supplypulse_changed"))
         lock.commit()
+        listener = lock.connection.driver_connection
         pending = {}
         next_scan = 0
         while True:
             lock.execute(text("SELECT 1"))
             lock.commit()
-            jobs = [monitor, refresh_briefing]
+            jobs = [apply_ready, monitor, refresh_briefing]
             if time.monotonic() >= next_scan:
                 next_scan = time.monotonic() + 10
                 jobs.append(files)
@@ -198,7 +201,11 @@ def main():
                     except Exception:
                         log.exception("Retrying %s", job.__name__)
                 pending[job] = pool.submit(job, engine)
-            time.sleep(2)
+            # A feed can finish while another download is still in progress.
+            # Wake on commit, with a short recovery scan after a missed signal.
+            if listener.notifies or select.select([listener], [], [], 2)[0]:
+                listener.poll()
+                listener.notifies.clear()
 
 
 if __name__ == "__main__":

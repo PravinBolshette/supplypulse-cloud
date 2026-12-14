@@ -1,6 +1,7 @@
 """Reconcile the local portfolio briefing with one committed snapshot."""
 
 import json
+from contextlib import nullcontext
 
 import pandas as pd
 from sqlalchemy import text
@@ -29,10 +30,15 @@ def render(f):
     return "\n\n".join(lines)
 
 
-def refresh_briefing(engine, *, save=True):
-    with engine.connect().execution_options(isolation_level="REPEATABLE READ") as c, c.begin():
-        if not c.scalar(text("SELECT pg_try_advisory_xact_lock(7823465)")):
+def refresh_briefing(engine, *, save=True, transaction=None):
+    """Use the writer's snapshot when publishing scores, or reconcile independently."""
+    own = transaction is None
+    context = engine.connect().execution_options(isolation_level="REPEATABLE READ") if own else nullcontext(transaction)
+    with context as c, (c.begin() if own else nullcontext()):
+        if own and not c.scalar(text("SELECT pg_try_advisory_xact_lock(7823465)")):
             return None
+        if not own:
+            c.execute(text("SELECT pg_advisory_xact_lock(7823465)"))
         day = c.scalar(text("SELECT max(date) FROM dwh.fact_inventory_daily"))
         if not day or sales_pending(c, day):
             return None

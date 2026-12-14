@@ -260,7 +260,10 @@ def _rescore_day(conn, day, model, run_id):
     daily = build_supplier_features(data, dates, plan)
     su = daily[daily.as_of_date == end].reset_index(drop=True)
     sp = build_stockpoint_features(data, dates, su, plan)
-    sp["unknown_qty_orders"] = sp.unknown_qty_orders.astype("Int64")
+    # A missing value widens integer columns to float. Preserve nulls and
+    # serialize whole numbers as integers for PostgreSQL COPY.
+    for column in ("unknown_qty_orders", "reorder_point", "on_order"):
+        sp[column] = sp[column].astype("Int64")
     sp["days_to_stockout"] = None
     with conn.connection.cursor() as cur:
         copy_df(cur, su, "features.supplier_daily", list(su))

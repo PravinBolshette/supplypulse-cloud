@@ -69,6 +69,7 @@ def from_upload(data):
 
 
 def rescore(conn, day):
+    from supplypulse.streaming.briefing import refresh_briefing
     from supplypulse.streaming.factory import _rescore_day
     from supplypulse.streaming.processing import models
 
@@ -83,7 +84,13 @@ def rescore(conn, day):
         conn.execute(text(f"DELETE FROM {table} WHERE as_of_date=:day"), dict(day=day))
     conn.execute(text("DELETE FROM serving.anomalies WHERE as_of_date=:day AND entity_type='supplier'"), dict(day=day))
     conn.execute(text("DELETE FROM serving.forecasts WHERE generated_on=:day"), dict(day=day))
-    return _rescore_day(conn, day, models(), uuid4().hex)
+    results = _rescore_day(conn, day, models(), uuid4().hex)
+    if results["stockpoints"] != conn.scalar(
+        text("SELECT count(*) FROM dwh.fact_inventory_daily WHERE date=:day"), dict(day=day)
+    ):
+        raise ValueError("Incomplete same-day stockpoint scores")
+    refresh_briefing(conn.engine, transaction=conn)
+    return results
 
 
 def checked_day(tx, kind, clean):
@@ -221,7 +228,6 @@ def sale(tx, body, user):
             ON CONFLICT(date,warehouse_id,component_id) DO UPDATE SET demand_qty=dwh.fact_demand_daily.demand_qty+:units"""),
             p,
         )
-    scores = rescore(tx, body.date)
     tx.execute(
         text("""INSERT INTO serving.live_imports(digest,filename,kind,status,note)
         VALUES (:d,:r,'sale','imported',:note)"""),
@@ -231,4 +237,6 @@ def sale(tx, body, user):
             note=f"{user} · {len(body.items)} lines · {sum(i.units for i in body.items)} requested · {shortage} units short",
         ),
     )
+    # Mark the sales batch complete before computing the briefing in this transaction.
+    scores = rescore(tx, body.date)
     return dict(status="imported", shortage=shortage, scores=scores)

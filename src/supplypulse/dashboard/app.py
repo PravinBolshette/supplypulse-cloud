@@ -28,8 +28,9 @@ import pandas as pd
 import plotly.express as px
 import plotly.graph_objects as go
 import requests
-from dash import ALL, MATCH, Dash, Input, Output, State, callback_context, dash_table, dcc, html, no_update, set_props
+from dash import ALL, MATCH, Dash, Input, Output, Patch, State, callback_context, dash_table, dcc, html, no_update, set_props
 from flask import abort, has_request_context, request, session
+from plotly.utils import PlotlyJSONEncoder
 
 from supplypulse.dashboard import inbox, live, planning, proposals, stream, warehouse_work
 from supplypulse.dashboard.decision_view import (
@@ -206,6 +207,10 @@ def table(df: pd.DataFrame, cols=None, page_size=12, **kw):
     if df is None or df.empty:
         return html.P("No records found.", style={"color": "#64748b", "fontStyle": "italic", "fontSize": 13})
     cols = [c for c in (cols or list(df.columns)) if c in df.columns]
+    if continuous_ui():
+        # Native table filters belong to this browser tab. Keep them as data changes.
+        kw.setdefault("id", "report-" + hashlib.sha256(json.dumps(cols).encode()).hexdigest()[:16])
+        kw.update(persistence=True, persistence_type="memory", persisted_props=["filter_query", "sort_by"])
     clean_df = df[cols].copy()
     for lvl_col in ("level", "new_level", "prev_level"):
         if lvl_col in clean_df.columns:
@@ -476,7 +481,8 @@ def page_overview(user_prof: dict):
     return html.Div([
         html.Header([
             html.Div([html.H2("Supply Risk Overview"), html.P(title, id="overview-title"),
-                      html.Small("Updates automatically every 10 seconds", id="overview-status", role="status")]),
+                      html.Small("Live updates with a 10-second backup check" if continuous_ui()
+                                 else "Updates automatically every 10 seconds", id="overview-status", role="status")]),
             scope_controls(data["o"].get("warehouses", []), warehouse),
         ], className="ov-header"),
         dcc.Interval(id="overview-tick", interval=10_000),
@@ -818,6 +824,7 @@ def page_alerts(user_prof: dict):
         dcc.Store(id="alert-current-page"), dcc.Store(id="alert-deep-link", data=first_val),
         html.Div([planning.field("Selected alert", dd("alert-pick", opts, first_val, 720))], className="planner-selection"),
         html.Div(id="claim-message",role="status"),
+        dcc.Store(id="alert-sections"),
         html.Div(dcc.Store(id="decision-case-id"), id="alert-detail"),
         action_console,
         audit_panel,
@@ -1189,7 +1196,7 @@ def page_admin(user_prof: dict):
     return html.Div([
         planning.title("Users and Access", "Review access requests and manage employee roles."),
         dcc.Interval(id="admin-directory-tick", interval=15000, disabled=not continuous_ui()),
-        html.Small("Access requests and employee records refresh every 15 seconds." if continuous_ui() else "",
+        html.Small("Live directory updates with a 15-second backup check." if continuous_ui() else "",
                    id="admin-directory-status", role="status"),
         dcc.Store(id="admin-requests-state", data=api("/v1/admin/access-requests")),
         dcc.Store(id="admin-users-state", data=api("/v1/admin/users")),
@@ -1366,11 +1373,15 @@ if os.getenv("STREAMING_ENABLED") == "true":
     Output("stockpoint-scope", "data"), Output("overview-priority", "children"),
     Output("overview-secondary", "children"), Output("overview-version", "data"),
     Output("overview-status", "children"), Output("stockpoint-panel", "children", allow_duplicate=True),
-    Input("overview-tick", "n_intervals"),
+    Input("overview-tick", "n_intervals"), Input("live-render", "data", allow_optional=True),
     State("stockpoint-scope", "data"), State("stockpoint-count", "n_clicks"),
     State("overview-version", "data"), prevent_initial_call=True,
     running=[(Output("overview-tick", "disabled"), True, False)],
 )
+def update_overview(tick, signal, scope, clicks, previous):
+    return refresh_overview(tick, scope, clicks, previous)
+
+
 def refresh_overview(tick, scope, clicks, previous):
     unchanged = (no_update,) * 6
     profile = _get_session_user()
@@ -1383,7 +1394,7 @@ def refresh_overview(tick, scope, clicks, previous):
             return (*unchanged, "Session ended. Sign in again to refresh.", no_update)
         return (*unchanged, "Refresh failed. Showing previous figures and retrying in 10 seconds.", no_update)
     version = overview_version(data)
-    status = "Updates automatically every 10 seconds"
+    status = "Live updates with a 10-second backup check" if continuous_ui() else "Updates automatically every 10 seconds"
     updates = unchanged
     if previous != version:
         sections = overview_sections(profile, warehouse, **data, clicks=clicks or 0)
@@ -1768,7 +1779,30 @@ def save_planner_review(clicks, alert_id, selected_id, outcome, note, refresh):
     return (err(result), no_update) if failed(result) else ("Review saved.", (refresh or 0) + 1)
 
 
-@app.callback(Output("alert-detail", "children"), Input("alert-pick", "value"), Input("alerts-refresh-trigger", "data"))
+@app.callback(Output("alert-detail", "children"), Output("alert-sections", "data"),
+              Input("alert-pick", "value"), Input("alerts-refresh-trigger", "data"), State("alert-sections", "data"))
+def refresh_detail(aid, refresh_count, previous):
+    view = alert_detail(aid, refresh_count)
+    if not aid or not continuous_ui() or getattr(view["decision-case-id"], "data", None) != aid:
+        return view, None
+    # Compare server-rendered defaults only. Drafts stay in the mounted controls
+    # and never get copied to a different case, proposal revision or workflow state.
+    stamps = [hashlib.sha256(json.dumps(part, cls=PlotlyJSONEncoder).encode()).hexdigest()
+              for part in view.children]
+    current = dict(alert=aid, sections=stamps, editable=_has_perm(_get_session_user(), "alerts.acknowledge"))
+    if not previous or previous.get("alert") != aid or len(previous.get("sections", [])) != len(stamps):
+        return view, current
+    patch = Patch()
+    for index, part in enumerate(view.children):
+        if stamps[index] == previous["sections"][index]:
+            continue
+        if getattr(part, "id", None) == "commitment-editor" and previous.get("editable") == current["editable"]:
+            set_props("promise-results", {"children": part["promise-results"].children})
+            continue
+        patch["props"]["children"][index] = part
+    return patch, current
+
+
 def alert_detail(aid, refresh_count=None):
     if aid is None:
         return html.Div([dcc.Store(id="decision-case-id"), html.P("Select an alert from the inbox above.")])
@@ -1817,7 +1851,7 @@ def alert_detail(aid, refresh_count=None):
     return html.Div([
         dcc.Store(id="decision-case-id", data=a["alert_id"]),
         alert_header(a, ev.get("summary"), _has_perm(profile, "scenarios.run")),
-        warehouse_work.alert_tools(a, _has_perm(profile, "alerts.acknowledge"), api),
+        *warehouse_work.alert_tools(a, _has_perm(profile, "alerts.acknowledge"), api).children,
         html.Section([html.H3("Compare actions"), compare_actions(a, can_approve)],
                      id="action-comparison", className="planner-panel"),
         proposals.panel(a, action_state, profile),
@@ -2194,8 +2228,8 @@ def trigger_pipeline_cb(n, operation):
 
 
 @app.callback(Output("pipeline-job-list", "children"), Input("pipeline-poll", "n_intervals"),
-              Input("pipeline-submitted", "data"))
-def show_pipeline_jobs(_tick, _submitted):
+              Input("pipeline-submitted", "data"), Input("live-render", "data", allow_optional=True))
+def show_pipeline_jobs(_tick, _submitted, _live=None):
     response = api("/v1/pipeline/jobs")
     if failed(response):
         return err(response)
@@ -2211,9 +2245,13 @@ def show_pipeline_jobs(_tick, _submitted):
 @app.callback(Output("admin-requests-state", "data", allow_duplicate=True),
               Output("admin-users-state", "data", allow_duplicate=True),
               Output("admin-directory-status", "children"),
-              Input("admin-directory-tick", "n_intervals"),
+              Input("admin-directory-tick", "n_intervals"), Input("live-render", "data", allow_optional=True),
               State("admin-requests-state", "data"), State("admin-users-state", "data"),
               State("admin-user-pick", "value"), prevent_initial_call=True)
+def update_directory(tick, signal, previous_requests, previous_users, employee_id):
+    return refresh_admin_directory(tick or signal, previous_requests, previous_users, employee_id)
+
+
 def refresh_admin_directory(tick, previous_requests, previous_users, employee_id):
     if not tick or not _has_perm(_refresh_session_user(), "users.manage"):
         return no_update, no_update, no_update
@@ -2221,11 +2259,16 @@ def refresh_admin_directory(tick, previous_requests, previous_users, employee_id
     users = api("/v1/admin/users")
     if failed(requests) or failed(users):
         return no_update, no_update, "Directory refresh failed. Retrying in 15 seconds."
-    message = "Access requests and employee records refresh every 15 seconds."
-    # Never overwrite an employee role/status edit because another account changed.
+    message = "Live directory updates with a 15-second backup check."
     if employee_id is not None and users != previous_users:
-        message = "Employee records changed. Clear the employee selection to refresh the directory."
-        users = no_update
+        def access(directory):
+            return next(((u.get("role"), u.get("status")) for u in directory.get("users", [])
+                         if u["user_id"] == employee_id), None)
+        if access(previous_users or {}) != access(users):
+            message = "The selected employee's access changed. Check the latest role and status before saving."
+            role, status = access(users) or (None, None)
+            set_props("admin-user-role", {"value": role})
+            set_props("admin-user-status", {"value": status})
     return (requests if requests != previous_requests else no_update,
             users if users != previous_users else no_update, message)
 
@@ -2259,6 +2302,11 @@ def select_admin_request(request_id, response):
 @app.callback(Output("admin-user-pick", "options"), Output("admin-user-pick", "value"),
               Output("admin-users-table", "children"), Input("admin-users-state", "data"),
               State("admin-user-pick", "value"))
+def update_employee_options(response, selected):
+    options, current, directory = show_admin_users(response, selected)
+    return options, no_update if current == selected else current, directory
+
+
 def show_admin_users(response, selected):
     if failed(response):
         return [], None, err(response)
@@ -2271,7 +2319,7 @@ def show_admin_users(response, selected):
 
 
 @app.callback(Output("admin-user-role", "value"), Output("admin-user-status", "value"),
-              Input("admin-user-pick", "value"), Input("admin-users-state", "data"))
+              Input("admin-user-pick", "value"), State("admin-users-state", "data"))
 def select_admin_user(user_id, response):
     user = next((u for u in response.get("users", []) if u["user_id"] == user_id), {})
     return user.get("role"), user.get("status")

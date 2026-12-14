@@ -34,6 +34,17 @@ def _alerts(conn, day, components, suppliers):
     found = found[pd.to_datetime(found.created).dt.date == day]
     warnings = warnings[pd.to_datetime(warnings.created).dt.date == day]
     if len(found) or len(warnings):
+        # Match the insert's natural key. Recalculations on the same day keep
+        # the original alert evidence, including after a planner resolves it.
+        issued = set(conn.execute(text("""SELECT entity_type,entity_id,coalesce(warehouse_id,'')
+            FROM serving.alerts WHERE as_of_date=:day"""), {"day": day}).all())
+        found = found.loc[[
+            ("component", row.component_id, row.warehouse_id) not in issued for row in found.itertuples()
+        ]]
+        warnings = warnings.loc[[
+            ("supplier", row.supplier_id, "") not in issued for row in warnings.itertuples()
+        ]]
+    if len(found) or len(warnings):
         directory = pd.read_sql("SELECT supplier_id,backup_supplier_id FROM dwh.dim_supplier", conn).set_index("supplier_id")
         issue_detected_alerts(conn, found, warnings, directory, connection=conn.connection.driver_connection)
     with conn.connection.cursor() as cur:

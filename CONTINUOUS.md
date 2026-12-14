@@ -35,6 +35,8 @@ The temporary service token is shared by the API and the synthetic sales client.
 
 Stop on any failed command. Rebuild both groups after changing code. Run the migration after upgrading. Run the **last three commands only once** on the new database.
 
+For an existing continuous workspace, start PostgreSQL with `docker compose up -d --wait postgres`, rebuild both service groups below and apply the upgrade through `026_live_notifications`. Skip the restore and expansion scripts. Then follow **Start or resume**. The upgrade adds the database signals used by the dashboard and integration worker.
+
 ```powershell
 docker compose build api dashboard worker
 docker compose build stream-producer stream-consumer
@@ -59,7 +61,14 @@ docker compose ps
 4. Compare **Inventory & Demand**, **Orders**, **Shipments**, **Suppliers**, **Alerts & Actions** and **Executive Scorecard**. Run **Scenario Lab** once to see the comparison refresh with the latest data. Critical alert numbers in the top bar open the case. Use **Inspect earlier stock and risk scores** with a date such as `2026-10-31` and optional warehouse ID `W02`. This read-only table leaves the current operating date unchanged.
 5. Open a planner proposal and have a manager review it in a separate session. Viewers can observe permitted pages. Only an administrator can start or stop the simulator. A resolved case can leave a high-risk stockpoint until the stock or supply situation changes. Use **Record delivery** for physical receipts.
 
-The app checks committed changes every six seconds. Overview and the stream monitor have their own timers. An active edit or table filter can defer an update until cleared. Account administration and upload forms stay under manual control. The integration worker checks the portfolio about every two seconds and refreshes the briefing after committed changes. It waits for the sales batch. Overview reads the latest briefing on its next refresh. The automatic briefing uses local calculations and sends no data to an AI service. This is polling and simulation time can run much faster than real time.
+### What updates during the day
+
+* A recorded delivery, sale or accepted ERP import recalculates the operating day's scores, forecasts and alert rules across the portfolio. A shared database lock keeps these changes in order with the daily factory event. If scoring fails, the transaction rolls back. Earlier dates and the evidence saved when an alert opened remain available.
+* The factory still recalculates the portfolio each new day. Both paths use the selected trained models for predictions. Training and promotion have their own schedule. The executive briefing uses local calculations and waits for a pending synthetic sales batch to complete.
+* PostgreSQL signals the dashboard after a change commits. Each signed-in tab receives a small refresh signal over Server-Sent Events and requests its permitted data. Look for **Live updates connected**. Backup checks run every six seconds, with separate timers for Overview and the stream monitor. A reverse proxy should allow streaming responses on `/live/events` without buffering.
+* Keep typing while the dashboard updates. Open receipt quantities, unchanged alert forms, report filters and unrelated employee edits stay in place. Review the current date, order and outstanding balance before saving a receipt. Changing the stockpoint, closing the order or saving a receipt can reset its editor. A different alert or a changed proposal revision can replace its form. A status change such as resolving a case updates the alert list. Stock, risk and exposure still depend on the physical inventory and other scoring inputs.
+
+See the [same-day and daily verification results](docs/LIVE_UPDATES_2026-12-14.md) for examples and timing.
 
 The example pauses after three events. For indefinite operation set `$env:STREAM_COUNT='0'`, run `docker compose up -d stream-producer` while paused, then click **Start simulator**. If a day is waiting for sales, keep the sales service running until it completes. Stop the simulator and wait for zero lag and no pending sales before manual tests.
 
@@ -94,7 +103,7 @@ This adds two units to demand and reduces eight on hand to six. Stock cannot fal
 
 ## Public sources and model checks
 
-**Data Health** distinguishes last attempt, last success, observation date and earliest use. A failed request preserves the last download and reports the error. The worker checks each source every six hours and retries errors after 30 minutes. An observation first downloaded in December cannot affect an October score. The factory considers eligible records at the next day transition. Older public records can expire if the simulation outruns the real calendar. Data Health also displays the earliest date, latest date and archived observation count by source. The archive requests up to 30 past days of weather and port activity, 24 months of commodity prices and pressure readings, and 10 available LPI readings per country. News is limited to recent headlines. The provider can return fewer observations. The archive records first retrieval and retains distinct revisions. Only the latest observations enter the live feed. Archived data cannot retroactively change a past score.
+**Data Health** distinguishes last attempt, last success, observation date and earliest use. A failed request preserves the last download and reports the error. The worker checks each source every six hours and retries errors after 30 minutes. An observation first downloaded in December cannot affect an October score. The integration worker applies eligible observations on the current simulated day, including while the factory is paused. It also checks for missed signals about every two seconds. The daily transition picks up observations that become eligible on the new date. News provides context only. Older public records can expire if the simulation outruns the real calendar. Data Health also displays the earliest date, latest date and archived observation count by source. The archive requests up to 30 past days of weather and port activity, 24 months of commodity prices and pressure readings, and 10 available LPI readings per country. News is limited to recent headlines. The provider can return fewer observations. The archive records first retrieval and retains distinct revisions. Only the latest observations enter the live feed. Archived data cannot retroactively change a past score.
 
 | Source | Purpose | Maximum observation age in days |
 | --- | --- | ---: |

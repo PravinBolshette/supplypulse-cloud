@@ -23,7 +23,7 @@ const roles=['admin','manager','planner','viewer'];
       await page.locator('#login-password').fill(password);
       await page.locator('#btn-login-submit').click();
       await page.locator('.ov-queue').waitFor();
-      await page.locator('#live-notifications span').first().waitFor();
+      await page.locator('#live-notifications').getByText(/Live updates connected/).first().waitFor();
       await page.getByText('Inspect earlier stock and risk scores',{exact:true}).click();
       const history=page.locator('#history-result');
       await page.fill('#history-date','2026-02-31');

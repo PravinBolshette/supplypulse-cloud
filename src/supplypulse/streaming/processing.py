@@ -187,4 +187,10 @@ def process(engine, e, meta):
             alerts_generated=:alerts,details=cast(:details AS jsonb),processed_at=clock_timestamp() WHERE event_id=:uid"""),
             dict(params, status=status, ms=1000 * (time.perf_counter() - start), alerts=len(alerts), details=json.dumps(details)),
         )
+        if isinstance(e.payload, Day):
+            from supplypulse.streaming.briefing import refresh_briefing
+            from supplypulse.streaming.erp import active
+
+            if active():
+                refresh_briefing(engine, transaction=conn)
     return status

@@ -256,6 +256,7 @@ def register(app, api):
         result = api("/v1/streaming/simulator/" + action, method="post")
         return result.get("_error") or f"Simulator {action} requested. Check the worker status below."
 
-    @app.callback(Output("stream-activity", "children"), Input("stream-tick", "n_intervals"))
-    def poll(_):
+    @app.callback(Output("stream-activity", "children"), Input("stream-tick", "n_intervals"),
+                  Input("live-render", "data", allow_optional=True))
+    def poll(_, _live=None):
         return activity(api("/v1/streaming/status"))
