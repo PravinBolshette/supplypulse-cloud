@@ -18,7 +18,7 @@ import hashlib
 import json
 import os
 import secrets
-from datetime import date, timedelta
+from datetime import timedelta
 from time import monotonic
 from typing import Any
 from urllib.parse import parse_qs
@@ -240,8 +240,8 @@ def row(*c):
     return html.Div(list(c), className="sp-row")
 
 
-def dd(id_, options, value=None, width=240, **kw):
-    return dcc.Dropdown(id=id_, options=options, value=value, clearable=False, style={"width": "100%", "maxWidth": width, "display": "inline-block"}, **kw)
+def dd(id_, options, value=None, width=240, clearable=False, **kw):
+    return dcc.Dropdown(id=id_, options=options, value=value, clearable=clearable, style={"width": "100%", "maxWidth": width, "display": "inline-block"}, **kw)
 
 
 # ----------------------------------------------------------------------------- Figures
@@ -1058,7 +1058,9 @@ def page_health(user_prof: dict):
             dcc.Download(id="download-powerbi-json"),
             html.Div(id="powerbi-feedback", role="status"),
         ]) if _has_perm(user_prof, "powerbi.export") else None,
-        html.H4("Feed connections"),
+        html.H4("Batch import history" if continuous_ui() else "Feed connections"),
+        html.P("This table tracks logged imports. See Public feed updates for the live connections and "
+               "their latest observations.") if continuous_ui() else None,
         html.P("Latest stored event is the newest business or observation date in the database. "
                "Import dates and rejected rows come from the feed’s import log."),
         table(pd.DataFrame(feed_rows),
@@ -1144,6 +1146,9 @@ def page_admin(user_prof: dict):
 
     return html.Div([
         planning.title("Users and Access", "Review access requests and manage employee roles."),
+        dcc.Interval(id="admin-directory-tick", interval=15000, disabled=not continuous_ui()),
+        html.Small("Access requests and employee records refresh every 15 seconds." if continuous_ui() else "",
+                   id="admin-directory-status", role="status"),
         dcc.Store(id="admin-requests-state", data=api("/v1/admin/access-requests")),
         dcc.Store(id="admin-users-state", data=api("/v1/admin/users")),
 
@@ -1168,7 +1173,7 @@ def page_admin(user_prof: dict):
         html.Div([
             html.H3("Employee directory"),
             row(
-                dd("admin-user-pick", [], width=400, placeholder="Select an employee"),
+                dd("admin-user-pick", [], width=400, placeholder="Select an employee", clearable=True),
                 dd("admin-user-role", [
                     {"label": "Role: Viewer", "value": "viewer"},
                     {"label": "Role: Planner", "value": "planner"},
@@ -1882,7 +1887,10 @@ def filter_and_refresh_alerts(status_val, level_val, warehouse, entity, kind, pa
         aud_table = table(aud_df, aud_cols, 8) if not aud_df.empty else html.P("No audit records yet.")
     else:
         aud_table = html.P("Audit logs restricted to Managers & Admins.")
-    return tbl, grouped_tbl, opts, open_opts, aud_table, picked, {"rows": records, "filters": selected, "total": a["total"]}, page
+    loaded = {"rows": records, "filters": selected, "total": a["total"]}
+    if records:
+        loaded["as_of_date"] = a.get("current_as_of") or a.get("age_reference")
+    return tbl, grouped_tbl, opts, open_opts, aud_table, picked, loaded, page
 
 
 @app.callback(
@@ -2080,7 +2088,7 @@ def run_interactive_simulation(n, scope, sup, region, crit, comp, delay, out, de
         return html.P("The simulation returned an incomplete comparison. Choose Compare scenarios to retry.", role="alert")
     return html.Div([
         html.H4("30-day scenario comparison"),
-        html.P(f'Data as of {r["as_of_date"]} · {count} stockpoints · {r["params"]["n_sims"]:,} iterations per stockpoint · '
+        html.P(f'Data as of {r["as_of_date"]} · {count} stockpoint{"s" if count != 1 else ""} · {r["params"]["n_sims"]:,} iterations per stockpoint · '
                f'Seed {r["params"]["seed"]} · {monotonic() - started:.1f} seconds'),
         scenario_table(r),
         receipt_coverage,
@@ -2097,13 +2105,17 @@ def export_alerts_csv(current, all_matching, loaded):
     if not loaded:
         return no_update, "Load a page before exporting."
     try:
-        rows = inbox.export_all(api, loaded["filters"]) if callback_context.triggered_id == "btn-export-all-alerts" else loaded["rows"]
+        if callback_context.triggered_id == "btn-export-all-alerts":
+            rows, stamp = inbox.export_snapshot(api, loaded["filters"])
+        else:
+            rows, stamp = loaded["rows"], loaded.get("as_of_date")
     except ValueError as exc:
         return no_update, str(exc)
     if not rows:
         return no_update, "No matching rows to export."
     frame = pd.DataFrame(rows)
-    return dcc.send_data_frame(frame.to_csv, filename=f"supplypulse_alerts_{date.today()}.csv", index=False), f"Exported {len(rows)} alerts."
+    stamp = stamp or "undated"
+    return dcc.send_data_frame(frame.to_csv, filename=f"supplypulse_alerts_{stamp}.csv", index=False), f"Exported {len(rows)} alerts."
 
 
 @app.callback(Output("download-powerbi-json", "data"), Output("powerbi-feedback", "children"),
@@ -2114,7 +2126,8 @@ def export_powerbi_data(n):
     pbi = api("/v1/powerbi/export")
     if failed(pbi):
         return no_update, err(pbi)
-    return (dcc.send_string(json.dumps(pbi, indent=2), filename=f"supplypulse_powerbi_{date.today()}.json"),
+    stamp = pbi.get("as_of_date") or "undated"
+    return (dcc.send_string(json.dumps(pbi, indent=2), filename=f"supplypulse_powerbi_{stamp}.json"),
             f"Exported {len(pbi['tables'])} tables.")
 
 
@@ -2147,6 +2160,28 @@ def show_pipeline_jobs(_tick, _submitted):
     return planning.grid(["Job", "Steps", "Requested by", "Status", "Result"], rows) if rows else html.P("No jobs queued yet.")
 
 
+@app.callback(Output("admin-requests-state", "data", allow_duplicate=True),
+              Output("admin-users-state", "data", allow_duplicate=True),
+              Output("admin-directory-status", "children"),
+              Input("admin-directory-tick", "n_intervals"),
+              State("admin-requests-state", "data"), State("admin-users-state", "data"),
+              State("admin-user-pick", "value"), prevent_initial_call=True)
+def refresh_admin_directory(tick, previous_requests, previous_users, employee_id):
+    if not tick or not _has_perm(_refresh_session_user(), "users.manage"):
+        return no_update, no_update, no_update
+    requests = api("/v1/admin/access-requests")
+    users = api("/v1/admin/users")
+    if failed(requests) or failed(users):
+        return no_update, no_update, "Directory refresh failed. Retrying in 15 seconds."
+    message = "Access requests and employee records refresh every 15 seconds."
+    # Never overwrite an employee role/status edit because another account changed.
+    if employee_id is not None and users != previous_users:
+        message = "Employee records changed. Clear the employee selection to refresh the directory."
+        users = no_update
+    return (requests if requests != previous_requests else no_update,
+            users if users != previous_users else no_update, message)
+
+
 @app.callback(Output("admin-req-pick", "options"), Output("admin-req-pick", "value"),
               Output("admin-requests-table", "children"), Input("admin-requests-state", "data"),
               State("admin-req-pick", "value"))
@@ -2156,7 +2191,10 @@ def show_admin_requests(response, selected):
     requests = response.get("requests", [])
     pending = [{"label": f"#{r['request_id']} — {r['full_name']} ({r['work_email']}) [{r['requested_role']}]",
                 "value": r["request_id"]} for r in requests if r["status"] == "pending"]
-    if selected not in {option["value"] for option in pending}:
+    if selected in {option["value"] for option in pending}:
+        # Preserving the selected ID also preserves the draft note and assigned role.
+        selected = no_update
+    else:
         selected = pending[0]["value"] if pending else None
     return pending, selected, table(pd.DataFrame(requests), [
         "request_id", "full_name", "work_email", "company", "department", "requested_role", "status", "assigned_role", "created_at"

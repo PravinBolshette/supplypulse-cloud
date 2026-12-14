@@ -7,6 +7,7 @@ import re
 from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime, timezone
 from email.utils import parsedate_to_datetime
+from importlib import import_module
 from xml.etree import ElementTree
 
 import pandas as pd
@@ -251,6 +252,8 @@ def refresh(engine, force=False, *, archive_only=False):
                     dict(name=name, records=json.dumps(history, allow_nan=False)),
                 )
                 if archive_only:
+                    if inserted.rowcount:
+                        c.execute(text("INSERT INTO serving.live_changes DEFAULT VALUES ON CONFLICT DO NOTHING"))
                     return name, "archived", inserted.rowcount
                 c.execute(
                     text("""INSERT INTO serving.live_sources(name,succeeded_at,observed,eligible,status,records)
@@ -278,8 +281,12 @@ def refresh(engine, force=False, *, archive_only=False):
                 )
             return name, reason, 0
 
+    due = [n for n in tasks if archive_only or force or n not in recent]
+    if {"NY Fed GSCPI", "Commodity prices"}.intersection(due):
+        # Initialize the shared Excel reader before two workers can load it concurrently.
+        import_module("openpyxl")
     with ThreadPoolExecutor(4) as pool:
-        return list(pool.map(update, [n for n in tasks if archive_only or force or n not in recent]))
+        return list(pool.map(update, due))
 
 
 def apply_available(conn, day):

@@ -12,6 +12,7 @@ def display(user, page, body):
     return html.Div(
         [
             dcc.Store(id="live-signal"),
+            dcc.Store(id="import-day"),
             dcc.Store(id="live-render"),
             dcc.Store(id="live-seen"),
             dcc.Interval(id="live-clock", interval=6000),
@@ -49,11 +50,12 @@ def health(api, training=False):
             return planning.notice("Live model checks begin after the first simulated day.")
         report = recent[0]["report"]
         candidates = data["candidate"]
+        error = f"{report['brier']:.4f}" if report["brier"] is not None else "pending"
         lines = [
             html.H3("Simulation monitoring · " + recent[0]["as_of_date"]),
             html.P(
                 f"{report['days']} simulated days · {report['matured_rows']} completed 14-day outcomes · "
-                f"Stockout Brier score {report['brier'] if report['brier'] is not None else 'pending'}"
+                f"Stockout Brier score {error}"
             ),
             html.P(
                 "The Brier score measures probability error. Lower is better. Historical outcomes here include synthetic records."
@@ -174,7 +176,8 @@ def register(app, api, profile, pages):
         if data.get("pending"):
             notices.append(html.Span(" · Waiting for the synthetic ERP sales batch"))
         if data["critical"]:
-            notices.append(html.Strong(f" · {len(data['critical'])} critical alerts "))
+            count = len(data["critical"])
+            notices.append(html.Strong(f" · {count} critical alert{'s' if count != 1 else ''} "))
             notices.extend(
                 dcc.Link(f"#{a['alert_id']} {a['entity_id']} ", href=f"/app/alerts?alert_id={a['alert_id']}")
                 for a in data["critical"][:5]
@@ -201,6 +204,14 @@ def register(app, api, profile, pages):
         Output("live-edit-warning", "children"),
         Input("live-signal", "data"),
         State("live-seen", "data"),
+    )
+
+    app.clientside_callback(
+        """function(signal, day) {
+            if (!signal || signal.day === day) return window.dash_clientside.no_update;
+            return signal.day;
+        }""",
+        Output("import-day", "data"), Input("live-signal", "data"), State("import-day", "data"),
     )
 
     @app.callback(

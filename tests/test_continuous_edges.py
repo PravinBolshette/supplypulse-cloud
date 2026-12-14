@@ -61,9 +61,12 @@ def test_archive_retry_and_isolation(monkeypatch, db_ready):
         engine = SimpleNamespace(connect=lambda: nullcontext(c), begin=lambda: nullcontext(c))
         sql = text("SELECT * FROM serving.live_sources ORDER BY name")
         before = c.execute(sql).all()
+        notice = text("SELECT count(*) FROM serving.live_changes WHERE transaction_id=txid_current()")
+        assert c.scalar(notice) == 0
         for expected in (1, 0):
             result = public.refresh(engine, archive_only=True)
             assert len(result) == 5 and all(r[1:] == ("archived", expected) for r in result)
+            assert c.scalar(notice) == 1
         assert public.weather.call_args.args[-1] == 90
         public.pressure.assert_called_with(120)
         public.ports.side_effect = TimeoutError

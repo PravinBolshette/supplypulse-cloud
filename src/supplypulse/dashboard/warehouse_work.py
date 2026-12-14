@@ -132,8 +132,9 @@ def register(app,api):
         return html.P("Required columns: "+", ".join(names)+(". For a receipt, include actual_arrival and qty_received." if kind=="shipments" else "."))
 
     @app.callback(Output("import-preview","children"),Output("import-verified","data"),Output("import-save","disabled"),
-                  Input("import-kind","value"),Input("import-upload","contents"),State("import-upload","filename"))
-    def preview(kind,contents,name):
+                  Input("import-kind","value"),Input("import-upload","contents"),Input("import-day","data",allow_optional=True),
+                  State("import-upload","filename"))
+    def preview(kind,contents,day,name):
         if not contents:
             return "Choose a UTF-8 CSV or Excel workbook containing up to 5,000 rows.",None,True
         try:
@@ -146,7 +147,7 @@ def register(app,api):
         rows=result["preview"]
         valid=result["status"]=="ready"
         errors=[html.Li(str(e)) for e in result["errors"]]
-        report=html.Div([html.P(f"{name} · {result['total']} input rows · {result['duplicates']} duplicate rows · {result['rejected']} rejected"),
+        report=html.Div([html.P(f"Preview for {day}") if day else None, html.P(f"{name} · {result['total']} input rows · {result['duplicates']} duplicate rows · {result['rejected']} rejected"),
                          html.Ul(errors) if errors else None,
                          planning.grid(list(rows[0]),[list(r.values()) for r in rows]) if rows else None])
         return report,fingerprint(kind,contents) if valid else None,not valid

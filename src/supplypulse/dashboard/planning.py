@@ -26,7 +26,7 @@ def fmt(value, unit="", precision=0):
             return "Unavailable"
     except (ValueError, TypeError):
         return "Unavailable"
-    suffix = " unit" if unit == " units" and value == 1 else unit
+    suffix = unit[:-1] if unit in (" units", " days") and value == 1 else unit
     return f"{value:,.{precision}f}{suffix}"
 
 
