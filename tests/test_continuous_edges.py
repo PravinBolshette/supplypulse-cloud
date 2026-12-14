@@ -69,6 +69,13 @@ def test_archive_retry_and_isolation(monkeypatch, db_ready):
             assert c.scalar(notice) == 1
         assert public.weather.call_args.args[-1] == 90
         public.pressure.assert_called_with(120)
+        pause = Mock()
+        monkeypatch.setattr(public, "time", SimpleNamespace(sleep=pause))
+        public.ports.side_effect = [public.PortWatchRateLimit(), rows, public.PortWatchRateLimit(), public.PortWatchRateLimit()]
+        retry = {n: s for n, s, _ in public.refresh(engine, archive_only=True)}
+        assert retry["PortWatch ports"] == "archived"
+        assert retry["PortWatch chokepoints"] == "PortWatchRateLimit"
+        assert pause.call_count == 2
         public.ports.side_effect = TimeoutError
         public.weather.return_value = [dict(day="2999-01-01")]
         errors = dict((n, s) for n, s, _ in public.refresh(engine, archive_only=True))

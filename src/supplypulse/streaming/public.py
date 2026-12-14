@@ -4,10 +4,11 @@ import hashlib
 import io
 import json
 import re
+import time
 from concurrent.futures import ThreadPoolExecutor
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
-from importlib import import_module
+from threading import Lock
 from xml.etree import ElementTree
 
 import pandas as pd
@@ -75,6 +76,10 @@ def weather(locations, today, days=30):
     return rows
 
 
+class PortWatchRateLimit(ValueError):
+    """ArcGIS may return a quota error in an HTTP 200 response."""
+
+
 def ports(ids, choke, days=1):
     field = "n_total" if choke else "portcalls"
     layer = "Daily_Chokepoints_Data" if choke else "Daily_Ports_Data"
@@ -83,22 +88,31 @@ def ports(ids, choke, days=1):
         return []
     url = ARCGIS + layer + "/FeatureServer/0/query"
     result = []
-    for start in range(0, len(ids), 6):
-        group = ids[start : start + 6]
-        clause = "portid IN (" + ",".join("'" + p + "'" for p in group) + ")"
+    # Bound the server scan as well as the response. Sorting the full port history
+    # can exhaust the ArcGIS request budget even for a small result set.
+    # Allow a month of publication lag on top of the shifted baseline window.
+    # The service has one row per location and day, capped at 1,000 per page.
+    per_id = days + 102 + 30
+    size = min(6, max(1, 1000 // per_id))
+    today = datetime.now(timezone.utc).date()
+    since = today - timedelta(days=per_id - 1)
+    for start in range(0, len(ids), size):
+        group = ids[start : start + size]
+        clause = "portid IN (" + ",".join("'" + p + "'" for p in group) + f") AND date BETWEEN '{since}' AND '{today}'"
         data = fetch(
             url,
             where=clause,
             outFields="portid,date," + field,
-            orderByFields="date DESC,portid ASC",
-            # Each 90-day baseline uses shifted seven-day averages. Keep the same
-            # 102 preceding observations even at the start of a longer archive.
-            resultRecordCount=len(group) * (days + 102),
+            resultRecordCount=len(group) * per_id,
             returnGeometry="false",
             f="json",
         ).json()
         if data.get("error"):
+            if isinstance(data["error"], dict) and data["error"].get("code") == 429:
+                raise PortWatchRateLimit("PortWatch quota exceeded")
             raise ValueError("PortWatch query rejected")
+        if data.get("exceededTransferLimit"):
+            raise ValueError("Incomplete PortWatch page")
         records = [
             dict(pid=r["portid"], record_date=str(r["date"])[:10], calls=int(r[field]))
             for r in (x["attributes"] for x in data["features"])
@@ -127,8 +141,18 @@ def indicators(countries):
     ]
 
 
+_excel_lock = Lock()
+
+
+def _read_workbook(url, **options):
+    content = fetch(url).content
+    # Fetch in parallel, but initialize and run the shared Excel reader serially.
+    with _excel_lock:
+        return pd.read_excel(io.BytesIO(content), **options)
+
+
 def pressure(months=24):
-    frame = parse_gscpi(pd.read_excel(io.BytesIO(fetch(FED).content), sheet_name="GSCPI Monthly Data", header=None))
+    frame = parse_gscpi(_read_workbook(FED, sheet_name="GSCPI Monthly Data", header=None))
     return [
         dict(day=str(row.record_date), country="WLD", code="GSCPI", value=float(row.value))
         for row in frame.sort_values("record_date").tail(months).itertuples()
@@ -138,7 +162,7 @@ def pressure(months=24):
 def commodities(months=24):
     page = fetch("https://www.worldbank.org/en/research/commodity-markets").text
     found = re.search(r"https://thedocs\.worldbank\.org/en/doc/[a-zA-Z0-9-]+/related/CMO-Historical-Data-Monthly\.xlsx", page)
-    df = pd.read_excel(io.BytesIO(fetch(found.group() if found else PINK).content), sheet_name="Monthly Prices", header=4)
+    df = _read_workbook(found.group() if found else PINK, sheet_name="Monthly Prices", header=4)
     rows = []
     for name, code, category in [
         ("Copper", "COMM_COPPER", "Metals"),
@@ -237,7 +261,12 @@ def refresh(engine, force=False, *, archive_only=False):
 
     def update(name):
         try:
-            history = tasks[name]()
+            try:
+                history = tasks[name]()
+            except PortWatchRateLimit:
+                # Allow one quota window to pass. Persistent failures stay visible.
+                time.sleep(65)
+                history = tasks[name]()
             rows = latest(history)
             observed = max(date.fromisoformat(r["day"]) for r in rows)
             if observed > today:
@@ -282,9 +311,6 @@ def refresh(engine, force=False, *, archive_only=False):
             return name, reason, 0
 
     due = [n for n in tasks if archive_only or force or n not in recent]
-    if {"NY Fed GSCPI", "Commodity prices"}.intersection(due):
-        # Initialize the shared Excel reader before two workers can load it concurrently.
-        import_module("openpyxl")
     with ThreadPoolExecutor(4) as pool:
         return list(pool.map(update, due))
 

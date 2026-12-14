@@ -10,6 +10,7 @@ import logging
 import os
 import sys
 import time
+from pathlib import Path
 
 import joblib
 import numpy as np
@@ -25,6 +26,7 @@ from supplypulse.db import get_engine
 from supplypulse.models.common import (
     IF_FEATURES,
     MODEL_DIR,
+    REFERENCE_MODEL_DIR,
     STOCK_FEATURES,
     STOCK_INVENTORY,
     STOCK_SUPPLIER,
@@ -161,7 +163,19 @@ def top_importance(model: XGBClassifier, feats: list[str], n: int = 15) -> dict:
 
 
 # --------------------------------------------------------------------------- #
+def _check_training_output():
+    from supplypulse.models.bundles import model_root
+    output = os.getenv("MODEL_OUTPUT_DIR")
+    target = MODEL_DIR.resolve()
+    if (not output or Path(output).resolve() != target
+            or target.is_relative_to(REFERENCE_MODEL_DIR.resolve())
+            or target.is_relative_to((model_root() / "releases").resolve())
+            or (target / "manifest.json").exists()):
+        raise RuntimeError("Training requires a separate, unsealed candidate directory")
+
+
 def train_stockpoint(sp: pd.DataFrame) -> dict:
+    _check_training_output()
     label = "y_stockout_14d"
     d = sp[sp[label].notna()].reset_index(drop=True)
     masks = split_masks(d.as_of_date)
@@ -277,6 +291,7 @@ def gt_supplier_labels(eng, su: pd.DataFrame) -> pd.Series:
 
 
 def train_supplier(su: pd.DataFrame, eng) -> dict:
+    _check_training_output()
     from sklearn.metrics import average_precision_score
 
     from supplypulse.models.advanced_validation import cluster_bootstrap_ci
@@ -390,6 +405,7 @@ def train_supplier(su: pd.DataFrame, eng) -> dict:
 
 
 def train_anomaly(su: pd.DataFrame, eng) -> dict:
+    _check_training_output()
     d = su.dropna(subset=IF_FEATURES).reset_index(drop=True)
     masks = split_masks(d.as_of_date)
     tr = d[masks["train"]]
@@ -505,6 +521,7 @@ def build_shipment_snapshots(s: pd.DataFrame, su: pd.DataFrame, step_days: int =
 
 
 def train_shipment(su: pd.DataFrame, eng) -> dict:
+    _check_training_output()
     from sklearn.metrics import average_precision_score
 
     from supplypulse.models.advanced_validation import cluster_bootstrap_ci
@@ -946,10 +963,15 @@ def train_public_benchmarks(eng) -> dict:
 
 
 def main(steps: list[str] | None = None) -> None:
-    if os.getenv("ENVIRONMENT") == "production" and not os.getenv("MODEL_OUTPUT_DIR"):
-        raise RuntimeError("Production training requires a candidate output; use supplypulse.models.candidate")
     logging.basicConfig(level=logging.INFO, format="%(message)s")
     steps = steps or ["stockpoint", "supplier", "anomaly", "shipment", "public"]
+    if not os.getenv("MODEL_OUTPUT_DIR"):
+        from supplypulse.models.candidate import train_candidate
+        print(json.dumps(train_candidate(steps), indent=2))
+        return
+    _check_training_output()
+    if any(MODEL_DIR.iterdir()):
+        raise RuntimeError("Start training in an empty candidate directory")
     eng = get_engine()
     sp = su = None
     if set(steps) & {"stockpoint", "supplier", "anomaly", "shipment"}:

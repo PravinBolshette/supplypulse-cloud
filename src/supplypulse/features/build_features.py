@@ -63,7 +63,12 @@ def delivery_observations(eng, supplier_id=None):
                s.mode, s.route_chokepoints::text AS route_chokepoints,s.origin_port
           FROM dwh.fact_orders o JOIN dwh.fact_shipments s USING (order_id)
           LEFT JOIN reports r USING (shipment_id)
-          WHERE (cast(:sid as text) IS NULL OR o.supplier_id=:sid)"""), eng, params={"sid": supplier_id}, parse_dates=["po_date", "promised_date", "actual_arrival"])
+          WHERE (cast(:sid as text) IS NULL OR o.supplier_id=:sid)
+          UNION ALL
+          SELECT order_id,supplier_id,component_id,warehouse_id,po_date,promised_arrival,actual_arrival,
+                 delay_days,qty_ordered,qty_received,mode,route_chokepoints,origin_port
+          FROM dwh.supplemental_receipts
+          WHERE (cast(:sid as text) IS NULL OR supplier_id=:sid)"""), eng, params={"sid": supplier_id}, parse_dates=["po_date", "promised_date", "actual_arrival"])
 
 
 def load_inputs(eng) -> dict[str, pd.DataFrame]:

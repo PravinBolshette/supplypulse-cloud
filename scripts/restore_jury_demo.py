@@ -3,12 +3,13 @@ import argparse
 import gzip
 import hashlib
 import json
-from pathlib import Path
 from datetime import date
+from pathlib import Path
 
 from sqlalchemy import text
 
 from supplypulse.config import get_settings
+from supplypulse.data_gen.sample_receipts import restore_receipts
 from supplypulse.db import get_engine
 from supplypulse.risk.planning_context import component_context
 from supplypulse.risk.receipts import outstanding_receipts
@@ -68,6 +69,7 @@ def restore(repair_only=False):
                         (hashlib.sha256(SNAPSHOT.read_bytes()).hexdigest(),))
             if not cur.fetchone():
                 raise ValueError("This database has no matching jury snapshot restore.")
+            print(f"Restored {restore_receipts(cur)} historical receipts.")
             print(f"Filled planning details for {fill_planning_details(conn, snapshot)} alerts.")
             return
         for table in TABLES:
@@ -103,7 +105,8 @@ def restore(repair_only=False):
                VALUES (%s,%s,'demo_snapshot','synthetic_demo_restore',%s,%s,%s,0,'SUCCESS')""",
             (SNAPSHOT.name, hashlib.sha256(SNAPSHOT.read_bytes()).hexdigest(), snapshot["as_of"], row_count, row_count),
         )
-    print(f"Loaded {sum(map(len, snapshot['tables'].values())):,} synthetic case and supporting rows.")
+        restored = restore_receipts(cur)
+    print(f"Loaded {row_count:,} sample rows and {restored} historical receipts.")
 
 
 if __name__ == "__main__":

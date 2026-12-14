@@ -16,7 +16,8 @@ from supplypulse.db import get_connection
 from supplypulse.ingestion.common import REPO_ROOT
 
 log = logging.getLogger("supplypulse.models")
-MODEL_DIR = Path(os.getenv("MODEL_OUTPUT_DIR", str(REPO_ROOT / "data" / "models")))
+REFERENCE_MODEL_DIR = REPO_ROOT / "data" / "models"
+MODEL_DIR = Path(os.getenv("MODEL_OUTPUT_DIR", str(REFERENCE_MODEL_DIR)))
 MODEL_DIR.mkdir(parents=True, exist_ok=True)
 
 # day offsets from the first day of the data (540 days). 14-day purge gaps separate the sets

@@ -55,6 +55,8 @@ def init_schema() -> None:
                     continue
                 log.info("applying %s", f.name)
                 cur.execute(f.read_text(encoding="utf-8"))
+            from supplypulse.data_gen.sample_receipts import restore_receipts
+            restore_receipts(cur)
         conn.commit()
     finally:
         conn.close()

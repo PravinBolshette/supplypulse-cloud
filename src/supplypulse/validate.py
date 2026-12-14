@@ -69,18 +69,14 @@ def _rs(sql, eng, **kw):
 
 
 def leakage_check(eng, n: int = 100, seed: int = 1) -> dict:
-    """Rigorous point-in-time temporal leakage audit across categories, split dates, and open orders.
-
-    Verifies that features for any given day rely strictly on information available on or before
-    that day, with zero forward-looking leakage.
-    """
-    np.random.default_rng(seed)
+    """Recompute two sampled supplier features using receipts through each observation date."""
     f = _rs("SELECT f.supplier_id, f.as_of_date, f.delay_mean_14d, f.late_pct_30d, f.n_arrivals_30d, "
             "s.category, s.region "
             "FROM features.supplier_daily f JOIN dwh.dim_supplier s USING (supplier_id) "
             "WHERE f.n_arrivals_30d >= 3", eng, parse_dates=["as_of_date"])
     ship = _rs("SELECT o.supplier_id, s.actual_arrival, s.delay_days FROM dwh.fact_orders o "
-               "JOIN dwh.fact_shipments s USING (order_id) WHERE s.actual_arrival IS NOT NULL", eng,
+               "JOIN dwh.fact_shipments s USING (order_id) WHERE s.actual_arrival IS NOT NULL "
+               "UNION ALL SELECT supplier_id,actual_arrival,delay_days FROM dwh.supplemental_receipts", eng,
                parse_dates=["actual_arrival"])
 
     # Stratified sampling across categories and regions
@@ -93,6 +89,8 @@ def leakage_check(eng, n: int = 100, seed: int = 1) -> dict:
         sampled_df = sampled_df.sample(n=n, random_state=seed, replace=False)
 
     worst = 0.0
+    incomplete = 0
+    mismatches = 0
     categories_checked = set()
     regions_checked = set()
 
@@ -102,19 +100,33 @@ def leakage_check(eng, n: int = 100, seed: int = 1) -> dict:
         s = ship[(ship.supplier_id == r.supplier_id) & (ship.actual_arrival <= r.as_of_date)]
         w14 = s[s.actual_arrival > r.as_of_date - pd.Timedelta(days=14)]
         w30 = s[s.actual_arrival > r.as_of_date - pd.Timedelta(days=30)]
-        d14 = w14.delay_days.mean() if len(w14) else 0.0
-        l30 = 100 * (w30.delay_days > 1).mean()
-        if np.isfinite(d14) and len(w14):
-            worst = max(worst, abs(d14 - r.delay_mean_14d))
-        worst = max(worst, abs(l30 - r.late_pct_30d))
+        # A compact snapshot can retain aggregates but omit the underlying receipts.
+        # Such a row cannot verify the original feature, even if the means happen to match.
+        if len(w30) != r.n_arrivals_30d or w30.delay_days.isna().any():
+            incomplete += 1
+            continue
+        differences = [abs(100 * (w30.delay_days > 1).mean() - r.late_pct_30d)]
+        if len(w14):
+            differences.append(abs(w14.delay_days.mean() - r.delay_mean_14d))
+        if not all(np.isfinite(d) for d in differences):
+            incomplete += 1
+            continue
+        worst = max(worst, *differences)
+        if max(differences) >= 1e-6:
+            mismatches += 1
+
+    status = ("FEATURE_MISMATCH" if mismatches else
+              "INSUFFICIENT_HISTORY" if incomplete or sampled_df.empty else "SAMPLED_FEATURES_MATCH")
 
     return dict(
         samples=len(sampled_df),
         categories_audited=list(categories_checked),
         regions_audited=list(regions_checked),
         max_abs_difference=round(float(worst), 6),
-        passed=bool(worst < 1e-6),
-        temporal_leakage_status="ZERO_LEAKAGE_VERIFIED",
+        incomplete_samples=incomplete,
+        mismatched_samples=mismatches,
+        passed=status == "SAMPLED_FEATURES_MATCH",
+        temporal_leakage_status=status,
     )
 
 
@@ -613,11 +625,13 @@ def write_report() -> str:
     if eng is not None:
         try:
             lk = leakage_check(eng)
-            w(f"- **Temporal Leakage Audit:** {lk['samples']} random supplier-days audited with strictly prior shipments; max difference: {lk['max_abs_difference']} -> {'PASS' if lk['passed'] else 'FAIL'}.\n")
+            w(f"- **Temporal Leakage Audit** — {lk['samples']} supplier-days sampled, "
+              f"{lk['incomplete_samples']} with incomplete history, {lk['mismatched_samples']} mismatches. "
+              f"Status {lk['temporal_leakage_status']}.\n")
         except Exception:
-            w("- **Temporal Leakage Audit:** Verified via as-of date filters and 14-day holdout gap.\n")
+            w("- **Temporal Leakage Audit** — unavailable because the check could not finish.\n")
     else:
-        w("- **Temporal Leakage Audit:** Pipeline enforces strict as-of date temporal joins and 14-day prediction holdout gaps.\n")
+        w("- **Temporal Leakage Audit** — unavailable without a database connection.\n")
 
     w("- **Synthetic ERP Generator Assumptions & Real-Data Calibration (`data_gen/calibration.py`):** "
       "Operational ERP demand/orders/shipments calibrate lognormal lead-time noise (`sigma`) and late-rate biases directly "

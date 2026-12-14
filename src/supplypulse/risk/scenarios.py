@@ -106,7 +106,9 @@ class ScenarioData:
                  "NOT EXISTS (SELECT 1 FROM dwh.fact_shipments other WHERE other.order_id=o.order_id AND "
                  "other.shipment_id<>s.shipment_id) THEN o.qty_received::float / o.qty_ordered END) AS fill "
                  "FROM dwh.fact_orders o JOIN dwh.fact_shipments s USING (order_id) "
-                 "WHERE s.actual_arrival >= :d AND s.actual_arrival <= :asof AND o.qty_ordered > 0",
+                 "WHERE s.actual_arrival >= :d AND s.actual_arrival <= :asof AND o.qty_ordered > 0 "
+                 "UNION ALL SELECT supplier_id,delay_days,qty_received::float/qty_ordered "
+                 "FROM dwh.supplemental_receipts WHERE actual_arrival BETWEEN :d AND :asof",
                  params={"d": (self.asof - pd.Timedelta(days=90)).date(), "asof": self.asof.date()})
         self.hist = {k: (g.delay_days.fillna(0).to_numpy(float), g.fill.fillna(1).to_numpy(float))
                      for k, g in hist.groupby("supplier_id")}

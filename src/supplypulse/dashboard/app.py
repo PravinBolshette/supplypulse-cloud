@@ -28,7 +28,7 @@ import pandas as pd
 import plotly.express as px
 import plotly.graph_objects as go
 import requests
-from dash import ALL, MATCH, Dash, Input, Output, State, callback_context, dash_table, dcc, html, no_update
+from dash import ALL, MATCH, Dash, Input, Output, State, callback_context, dash_table, dcc, html, no_update, set_props
 from flask import abort, has_request_context, request, session
 
 from supplypulse.dashboard import inbox, live, planning, proposals, stream, warehouse_work
@@ -824,6 +824,27 @@ def page_alerts(user_prof: dict):
     ], className="planner-workspace planner-alerts")
 
 
+def scenario_supplier_options(options, eligible):
+    """Refresh availability without changing the planner's selected supplier."""
+    active = set(eligible)
+    suffix = " · No dated open receipts"
+    rows = []
+    for option in options:
+        label = option["label"].removesuffix(suffix)
+        rows.append({**option, "label": label if option["value"] in active else label + suffix})
+    return sorted(rows, key=lambda option: option["value"] not in active)
+
+
+def refresh_scenario_suppliers(signal, options):
+    if not signal or not options:
+        return no_update
+    eligible = api("/v1/scenarios/suppliers").get("supplier_ids")
+    if eligible is None:
+        return no_update
+    updated = scenario_supplier_options(options, eligible)
+    return updated if updated != options else no_update
+
+
 def page_scenario(user_prof: dict):
     if not _has_perm(user_prof, "scenarios.run"):
         return err({"_error": "403 Forbidden: Scenario simulation requires Planner permissions or higher."})
@@ -842,7 +863,14 @@ def page_scenario(user_prof: dict):
     for selected, choices in ((cid, comp_opts), (sid, opts), (wid, wh_opts)):
         if selected and all(item["value"] != selected for item in choices):
             choices.append({"label": selected, "value": selected})
-    default_supplier = sid or next((o["value"] for o in opts if o["value"] == "S037"), opts[0]["value"] if opts else None)
+    # Keep explicit links intact. A delay alone can only affect an outstanding receipt.
+    eligible = api("/v1/scenarios/suppliers").get("supplier_ids")
+    if eligible is not None:
+        opts = scenario_supplier_options(opts, eligible)
+    default_supplier = sid or (opts[0]["value"] if opts else None)
+    if not (sid or cid or wid) and eligible == [] and comp_opts:
+        cid = comp_opts[0]["value"]
+    initial_scope = "component" if cid or (wid and not sid) else "supplier"
 
     def number(label, control_id, default):
         return planning.field(label, dcc.Input(id=control_id, type="number", value=default))
@@ -869,7 +897,7 @@ def page_scenario(user_prof: dict):
             html.Div([
                 planning.field("Scope", dd("sc-scope", [{"label": "Supplier disruption", "value": "supplier"},
                     {"label": "Component / criticality", "value": "component"}, {"label": "Regional shock", "value": "region"}],
-                    "component" if cid else "supplier")),
+                      initial_scope)),
                 planning.field("Supplier", dd("sc-sup", opts, default_supplier)),
                 planning.field("Region", dd("sc-region", [
                     {"label": "All Regions", "value": "ALL"},
@@ -883,7 +911,7 @@ def page_scenario(user_prof: dict):
                 planning.field("Component", dcc.Dropdown(id="sc-comp", options=comp_opts, value=cid, placeholder="All components")),
                 planning.field("Warehouse (component scope)", dcc.Dropdown(id="sc-wh", options=wh_opts, value=wid,
                                                                            placeholder="All warehouses")),
-            ], className=f"ops-scenario-fields planner-scope scope-{'component' if cid else 'supplier'}", id="scenario-scope-fields"),
+            ], className=f"ops-scenario-fields planner-scope scope-{initial_scope}", id="scenario-scope-fields"),
             dcc.Store(id="scenario-preset-params", data={k: p["params"] for k, p in catalog.items()}),
             html.Details([html.Summary("Load a disruption preset"), html.Div(preset_cards, className="planner-presets")])
             if preset_cards else planning.notice("Disruption presets are unavailable. Select a scope and enter assumptions below."),
@@ -1001,12 +1029,16 @@ def feed_health_rows(dq):
     return rows
 
 
-def page_health(user_prof: dict):
+def page_health(user_prof: dict, *, refresh_sections=False):
     dq = api("/v1/dq/status")
     m = api("/v1/models")
     val = api("/v1/validation")
     runs = api("/v1/pipeline/runs")
     if failed(dq):
+        if refresh_sections:
+            set_props("health-summary", {"children": err(dq)})
+            set_props("health-reports", {"children": []})
+            return no_update
         return err(dq)
 
     fresh = pd.DataFrame(dq.get("freshness", []))
@@ -1044,20 +1076,24 @@ def page_health(user_prof: dict):
         html.Div(id="pipeline-job-list"),
     ], className="sp-card") if _has_perm(user_prof, "pipeline.manage") else None
 
-    parts = [
+    summary = [
         planning.title("Data Health", "Check feed dates and pipeline results before using a snapshot."),
         live.health(api) if continuous_ui() else None,
-        *([stream.panel(_has_perm(user_prof, "pipeline.manage"))] if os.getenv("STREAMING_ENABLED") == "true" else []),
         row(
             card("Data quality checks passed", f"{passed_count} / {total_checks}" if total_checks else "No checks recorded",
                  "Includes checks on the loaded snapshot" if frozen else "Latest recorded result for each check"),
         ),
+    ]
+    controls = [
+        *([stream.panel(_has_perm(user_prof, "pipeline.manage"))] if os.getenv("STREAMING_ENABLED") == "true" else []),
         admin_pipe_controls,
         html.Div([
             html.Button("Download Power BI JSON", id="btn-export-powerbi", n_clicks=0, className="sp-btn sp-btn-outline"),
             dcc.Download(id="download-powerbi-json"),
             html.Div(id="powerbi-feedback", role="status"),
         ]) if _has_perm(user_prof, "powerbi.export") else None,
+    ]
+    parts = [
         html.H4("Batch import history" if continuous_ui() else "Feed connections"),
         html.P("This table tracks logged imports. See Public feed updates for the live connections and "
                "their latest observations.") if continuous_ui() else None,
@@ -1123,7 +1159,13 @@ def page_health(user_prof: dict):
                                         ("Pipeline execution runs", runs, "lineage.read")):
         if failed(response) and _has_perm(user_prof, permission):
             parts.extend([html.H4(label), err(response)])
-    return html.Div(parts, className="sp-report")
+    if refresh_sections:
+        # Keep command responses, job polling, downloads and operation selection mounted.
+        set_props("health-summary", {"children": summary})
+        set_props("health-reports", {"children": parts})
+        return no_update
+    return html.Div([html.Div(summary, id="health-summary"), *controls,
+                     html.Div(parts, id="health-reports")], className="sp-report")
 
 
 def page_audit(user_prof: dict):
@@ -1282,6 +1324,8 @@ app = Dash(__name__, suppress_callback_exceptions=True, title="SupplyPulse | Ent
 proposals.register(app, api, _get_session_user)
 if continuous_ui():
     live.register(app, api, _refresh_session_user, PAGE_MAP)
+    app.callback(Output("sc-sup", "options"), Input("live-render", "data"),
+                 State("sc-sup", "options"), prevent_initial_call=True)(refresh_scenario_suppliers)
 
 planning.register_callbacks(app, lambda path, **kwargs: api(path, **kwargs))
 warehouse_work.register(app, api)
@@ -2083,7 +2127,11 @@ def run_interactive_simulation(n, scope, sup, region, crit, comp, delay, out, de
     count = r["summary"]["stockpoints_simulated"]
     receipt_coverage = scenario_receipt_coverage(r.get("receipt_coverage"))
     if not count:
-        return html.Div([html.P("No stockpoints with applicable inventory or orders matched this scope."), receipt_coverage])
+        message = ("This supplier has no open orders at the selected stockpoints. Choose a supplier with a dated "
+                   "open receipt, or use Component / criticality to test a demand change."
+                   if scope == "supplier" and not dem and not buf else
+                   "No stockpoints with applicable inventory or orders matched this scope.")
+        return html.Div([html.P(message), receipt_coverage])
     if not r.get("comparison"):
         return html.P("The simulation returned an incomplete comparison. Choose Compare scenarios to retry.", role="alert")
     return html.Div([

@@ -340,18 +340,12 @@ def latest(table: str, col: str = "as_of_date"):
     return df.d[0]
 
 
-_SD = {"obj": None, "t": 0.0}
-
-
 def scenario_data():
     from supplypulse.risk.scenarios import ScenarioData
-    if stream_api.enabled() or get_settings().environment == "production":
-        # Keep orders, scores, stock and forecast on one committed snapshot.
-        with ENG.connect().execution_options(isolation_level="REPEATABLE READ") as tx:
-            return ScenarioData(tx)
-    if _SD["obj"] is None or time.time() - _SD["t"] > 600:
-        _SD["obj"], _SD["t"] = ScenarioData(ENG), time.time()
-    return _SD["obj"]
+    # Even the packaged sample accepts deliveries and warehouse imports.
+    # Read one consistent snapshot per run, including changes from other workers.
+    with ENG.connect().execution_options(isolation_level="REPEATABLE READ") as tx:
+        return ScenarioData(tx)
 
 
 # ------------------------------------------------------------------ Pydantic Response Models
@@ -1852,6 +1846,17 @@ def scorecard(auth_user: UserContext = Depends(require_permission("scorecard.rea
 
 
 # ------------------------------------------------------------------ Scenarios & Simulation
+@v1_router.get("/scenarios/suppliers")
+def scenario_suppliers(auth_user: UserContext = Depends(require_permission("scenarios.run"))):
+    """Use exactly the dated receipt balances and stockpoints available to the simulator."""
+    from supplypulse.risk.scenarios import SCHEDULE_FIELDS
+    sd = scenario_data()
+    receipts = sd.orders.dropna(subset=SCHEDULE_FIELDS)
+    points = pd.MultiIndex.from_frame(receipts[["component_id", "warehouse_id"]])
+    eligible = receipts.loc[points.isin(sd.inv.index) & (receipts.outstanding_qty > 0)]
+    return {"as_of_date": str(sd.asof.date()), "supplier_ids": sorted(eligible.supplier_id.unique())}
+
+
 @v1_router.get("/scenarios/presets")
 def scenario_presets(auth_user: UserContext = Depends(require_permission("scenarios.run"))):
     """List available pre-configured disruption scenarios."""

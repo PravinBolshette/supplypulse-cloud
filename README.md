@@ -80,7 +80,9 @@ docker compose -p supplypulse_jury --profile app run --rm --no-deps api python s
 docker compose -p supplypulse_jury --profile app run --rm --no-deps api python scripts/restore_industry_case.py
 ```
 
-The first three commands build the app, start PostgreSQL and create the database tables. The first restore should print **Loaded 6,341 synthetic case and supporting rows.** The second adds the Rotterdam valve case, calculates its risk and prints the alert link.
+The first three commands build the app, start PostgreSQL and create the database tables. The first restore should print **Loaded 6,341 sample rows and 972 historical receipts.** The second adds the Rotterdam valve case, calculates its risk and prints the alert link.
+
+For an existing October sample, use the same Compose project and database as before. Rebuild the images and run the database upgrade above, then restart the app. Skip both restore commands. Migration 025 adds the original seven suppliers’ delivery history without changing stock or creating purchase orders. See the [integration checks](docs/INTEGRATION_CHECK_2026-12-14.md) for the upgrade and model replay results.
 
 ### 4. Start the app and sign in
 

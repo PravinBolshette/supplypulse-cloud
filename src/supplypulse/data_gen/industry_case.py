@@ -107,7 +107,7 @@ def score_single_source(conn, stock, suppliers, plan):
     """Score one warehouse and one dedicated supplier per component."""
     _write(conn, "features.stockpoint_daily", stock)
     _write(conn, "features.supplier_daily", suppliers)
-    model = Models()
+    model = Models(reference=True)
     stock["p_stockout_14d"] = model.p_stock(stock)
     stock["rule_score"] = scoring.stockpoint_rule_score(stock)
     stock["score"] = scoring.stockpoint_score(stock.p_stockout_14d, stock.rule_score)
@@ -124,7 +124,7 @@ def score_single_source(conn, stock, suppliers, plan):
     exposure = (100 * scoring.clip01((1.3-stock.inv_vs_safety)/1.3) * stock.criticality / 3).set_axis(keys)
     supplier_keys = pd.MultiIndex.from_frame(suppliers[["as_of_date", "supplier_id"]])
     subs = scoring.supplier_subscores(suppliers, pd.Series(exposure.reindex(supplier_keys).to_numpy(), index=suppliers.index))
-    suppliers["rule_score"] = scoring.supplier_rule_score(subs)
+    suppliers["rule_score"] = scoring.supplier_rule_score(subs, scoring.get_supplier_rule_weights(model.directory))
     suppliers["ml_disruption_prob"] = model.p_sup(suppliers)
     suppliers["score"] = scoring.supplier_score(suppliers.ml_disruption_prob, suppliers.rule_score)
     suppliers["level"] = scoring.level_of(suppliers.score)
@@ -199,7 +199,7 @@ def reproduce(conn):
         from supplypulse.models.score import score_open_shipments
         suppliers = pd.read_sql(text("SELECT * FROM features.supplier_daily WHERE supplier_id=:s AND as_of_date=:d"),
                                 conn, params={"s": SUPPLIER, "d": DAY}, parse_dates=["as_of_date"])
-        model = Models()
+        model = Models(reference=True)
         scored = score_open_shipments(conn, suppliers, model, pd.Timestamp(DAY))
         lot = scored.loc[scored.shipment_id == SHIPMENT].rename(columns={"p_delay_adj": "delay_prob"})
         lot = lot.assign(model_version=model.provenance["shipment"]["model_version"])

@@ -27,7 +27,7 @@ Use Docker Compose v2 on a fresh local installation. The default Compose file us
    docker compose -p supplypulse_jury --profile app ps
    ```
 
-   The restore should print `Loaded 6,341 synthetic case and supporting rows.` The host PostgreSQL port is 55432; both application containers connect to `postgres:5432` on their internal network. API startup seeds the local employee directory when it is empty.
+   The restore should print `Loaded 6,341 sample rows and 972 historical receipts.` The host PostgreSQL port is 55432. Both application containers connect to `postgres:5432` on their internal network. API startup seeds the local employee directory when it is empty.
 
 3. For later sessions on the same volume, run only `docker compose -p supplypulse_jury --profile app up -d api dashboard`. Keep the volume so the demo records and any rehearsed decisions persist. Sign in at [localhost:8050/login](http://localhost:8050/login).
 

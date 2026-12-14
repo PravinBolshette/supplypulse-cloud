@@ -221,9 +221,10 @@ def register(app, api, profile, pages):
         State("url", "search"),
         State("sup-pick", "value", allow_optional=True),
         State("btn-sim", "n_clicks", allow_optional=True),
+        State("health-reports", "id", allow_optional=True),
         prevent_initial_call=True,
     )
-    def update(signal, path, search, supplier, ran):
+    def update(signal, path, search, supplier, ran, health_reports=None):
         page = (path or "").rstrip("/").split("/")[-1]
         if not signal or page not in pages or page in {"overview", "imports", "admin"}:
             return no_update
@@ -231,6 +232,8 @@ def register(app, api, profile, pages):
         _, _, permission, render = pages[page]
         if not user or permission not in user.get("permissions", []):
             return planning.notice("Sign in again to refresh this view.")
+        if page == "health" and health_reports:
+            return render(user, refresh_sections=True)
         if page == "alerts":
             set_props("alerts-refresh-trigger", {"data": int(signal["version"].split("-")[0]) + 1000000})
             return no_update

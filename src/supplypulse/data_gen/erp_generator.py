@@ -668,6 +668,11 @@ def load_to_postgres(tables: dict[str, pd.DataFrame]) -> None:
         with conn.cursor() as cur:
             cur.execute("TRUNCATE " + ", ".join(f"dwh.{t}" for t in LOAD_ORDER) +
                         " RESTART IDENTITY CASCADE")
+            # The audit log survives regeneration. Retire the sample marker in
+            # the same transaction so a later schema init cannot reattach it.
+            cur.execute("""UPDATE dwh.erp_ingestion_registry SET status='SUPERSEDED'
+                           WHERE entity_type='demo_snapshot' AND source_system='synthetic_demo_restore'
+                           AND status='SUCCESS'""")
             for name in LOAD_ORDER:
                 cols = LOAD_COLUMNS[name]
                 copy_df(cur, tables[name], f"dwh.{name}", cols)

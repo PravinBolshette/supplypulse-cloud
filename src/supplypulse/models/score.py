@@ -21,6 +21,7 @@ from supplypulse.db import get_connection, get_engine
 from supplypulse.ingestion.common import copy_df
 from supplypulse.models.common import (
     MODEL_DIR,
+    REFERENCE_MODEL_DIR,
     apply_platt_calibration,
     clf_metrics,
     resolve_first_scored_day,
@@ -37,10 +38,10 @@ FIRST_SCORED_DAY = 120      # earlier days lack a 90-120 day history for the bas
 class StockpointModel:
     """Load only the verified inventory predictor for receipt-time scoring."""
 
-    def __init__(self):
+    def __init__(self, *, reference=False):
         from supplypulse.models.bundles import active_directory, verify
         from supplypulse.models.provenance import stockpoint_version
-        directory = active_directory(MODEL_DIR)
+        directory = REFERENCE_MODEL_DIR if reference else active_directory(MODEL_DIR)
         if (directory / "manifest.json").exists():
             verify(directory)
         self.directory = directory
@@ -61,10 +62,10 @@ class StockpointModel:
 class Models(StockpointModel):
     """Loads every saved model once."""
 
-    def __init__(self):
+    def __init__(self, *, reference=False):
         from supplypulse.models.provenance import identity
 
-        super().__init__()
+        super().__init__(reference=reference)
         directory = self.directory
         self.sup_feats = json.load(open(directory / "supplier_features.json"))
         self.sup_model_type = "xgb"
