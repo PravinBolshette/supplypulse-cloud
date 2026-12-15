@@ -7,9 +7,12 @@ from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field
 
 from supplypulse.db import get_connection
+from supplypulse.risk.repricing import priced_alert
+from supplypulse.streaming.erp import active
 
 
 class Proposal(BaseModel):
+    estimate_id: str | None = None
     action_type: str
     rationale: str = Field(min_length=1, max_length=2000)
     previous_revision: int = Field(ge=0)
@@ -28,6 +31,8 @@ def rows(cur):
 
 
 def lock_alert(cur, aid):
+    if active():
+        cur.execute("SELECT pg_advisory_xact_lock(7823462)")
     cur.execute("SELECT status FROM serving.alerts WHERE alert_id=%s FOR UPDATE", (aid,))
     row = cur.fetchone()
     if not row:
@@ -52,7 +57,14 @@ def build_router(permission, get_alert, audit):
                         WHERE p.revision=m.proposal_version AND """ + where +
                         " ORDER BY coalesce(p.decided_at,p.submitted_at) DESC,p.alert_id",
                         () if manager else (user.user,))
-            return {"proposals": rows(cur)}
+            items=rows(cur)
+            if items and active():
+                cur.execute("""SELECT alert_id,item FROM serving.case_watch WHERE alert_id=ANY(%s)
+                    AND item LIKE 'proposal:%%' AND snapshot='true'::jsonb""",([r["alert_id"] for r in items],))
+                stale=set(cur.fetchall())
+                for item in items:
+                    item["needs_review"]=(item["alert_id"],"proposal:"+str(item["revision"])) in stale
+            return {"proposals": items}
 
     @router.post("/alerts/{aid}/proposals")
     def propose(aid: int, body: Proposal, user=Depends(permission("alerts.acknowledge"))):
@@ -64,7 +76,10 @@ def build_router(permission, get_alert, audit):
         with closing(get_connection()) as conn, conn, conn.cursor() as cur:
             if lock_alert(cur, aid) == "resolved":
                 raise HTTPException(409, "This alert has been resolved")
-            choices = get_alert(aid).get("prescriptive_action_options") or []
+            case=priced_alert(get_alert(aid))
+            if case.get("estimate_id") and body.estimate_id!=case["estimate_id"]:
+                raise HTTPException(409,"The current estimate changed. Refresh the case and check cost and benefit.")
+            choices = case.get("prescriptive_action_options") or []
             option = next((o for o in choices if o["action_type"] == body.action_type
                            and o.get("estimated_cost") is not None and o.get("net_savings") is not None
                            and o.get("feasibility") != "unavailable"), None)
@@ -109,7 +124,7 @@ def build_router(permission, get_alert, audit):
             if planner == user.user:
                 raise HTTPException(403, "Another person must review your submission")
             if body.decision == "approved":
-                if status == "resolved" or option not in (get_alert(aid).get("prescriptive_action_options") or []):
+                if status == "resolved" or option not in (priced_alert(get_alert(aid)).get("prescriptive_action_options") or []):
                     raise HTTPException(409, "Alert resolved or estimate changed. Reject the outdated proposal.")
             cur.execute("""UPDATE serving.mitigation_proposals SET decision=%s,decided_by=%s,
                         decided_at=now(),decision_note=%s WHERE alert_id=%s AND revision=%s""",

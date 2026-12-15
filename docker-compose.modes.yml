@@ -1,0 +1,115 @@
+# Local demo overlay. See MODES.md for prerequisites.
+x-watch: &watch
+  entrypoint: ["python", "-m", "supplypulse.streaming.workspaces"]
+  restart: unless-stopped
+  volumes:
+    - ./src:/app/src:ro
+services:
+  api:
+    <<: *watch
+    environment:
+      WORKSPACE_MODES: "true"
+      MODE_SERVICE: api
+    command: ["uvicorn","supplypulse.api.main:app","--host","0.0.0.0","--port","8000"]
+  dashboard:
+    <<: *watch
+    environment:
+      WORKSPACE_MODES: "true"
+      MODE_SERVICE: dashboard
+    command: ["python","-m","supplypulse.dashboard.app"]
+  worker:
+    <<: *watch
+    environment:
+      WORKSPACE_MODES: "true"
+      MODE_SERVICE: worker
+    command: ["python","-m","supplypulse.jobs"]
+  integrations:
+    <<: *watch
+    environment:
+      WORKSPACE_MODES: "true"
+      MODE_SERVICE: integrations
+      AIRFLOW_MANAGED: "true"
+    command: ["python","-m","supplypulse.streaming.continuous"]
+  stream-producer:
+    <<: *watch
+    environment:
+      WORKSPACE_MODES: "true"
+      MODE_SERVICE: producer
+    command: ["python","-m","supplypulse.streaming.worker","producer"]
+  stream-consumer:
+    <<: *watch
+    environment:
+      WORKSPACE_MODES: "true"
+      MODE_SERVICE: consumer
+    command: ["python","-m","supplypulse.streaming.worker","consumer"]
+  business-events:
+    <<: *watch
+    image: supplypulse-stream-consumer:latest
+    pull_policy: never
+    command: ["python","-m","supplypulse.streaming.business"]
+    depends_on:
+      kafka: {condition: service_healthy}
+      postgres: {condition: service_healthy}
+    volumes:
+      - ./src:/app/src:ro
+      - ./data:/app/data:ro
+    environment: &factory-env
+      POSTGRES_HOST: postgres
+      POSTGRES_USER: ${POSTGRES_USER:-supplypulse}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-supplypulse123}
+      POSTGRES_DB: supplypulse_demo_streamlive
+      ENVIRONMENT: demo
+      WORKSPACE_MODES: "true"
+      MODE_SERVICE: events
+      KAFKA_BOOTSTRAP: kafka:29092
+      STREAMING_ENABLED: "true"
+      STREAM_MODE: factory
+      CONTINUOUS_ENABLED: "true"
+      OMP_NUM_THREADS: "1"
+      OPENBLAS_NUM_THREADS: "1"
+  factory-scheduler:
+    image: supplypulse-airflow:latest
+    pull_policy: never
+    restart: unless-stopped
+    command: scheduler
+    depends_on:
+      postgres: {condition: service_healthy}
+    volumes:
+      - ./src:/opt/airflow/app/src:ro
+      - ./data:/opt/airflow/app/data:ro
+      - ./docker/mode_dags:/opt/airflow/dags:ro
+      - factory-archives:/opt/airflow/archives
+    environment:
+      <<: *factory-env
+      OPERATING_MODE: real
+      PORTWATCH_TOKEN: ${PORTWATCH_TOKEN:-}
+      AIRFLOW__CORE__LOAD_EXAMPLES: "false"
+      AIRFLOW__CORE__EXECUTOR: SequentialExecutor
+      AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: postgresql+psycopg2://${POSTGRES_USER:-supplypulse}:${POSTGRES_PASSWORD:-supplypulse123}@postgres/supplypulse_event_airflow
+      AIRFLOW__SCHEDULER__MIN_FILE_PROCESS_INTERVAL: "90"
+      AIRFLOW__SCHEDULER__PARSING_PROCESSES: "1"
+  calendar:
+    profiles: [legacy-clock]
+    image: supplypulse-api:latest
+    pull_policy: never
+    restart: unless-stopped
+    depends_on:
+      postgres: {condition: service_healthy}
+    volumes:
+      - ./src:/app/src:ro
+      - ./data:/app/data:ro
+    command: ["python","-m","supplypulse.streaming.calendar_day"]
+    environment:
+      POSTGRES_HOST: postgres
+      POSTGRES_USER: ${POSTGRES_USER:-supplypulse}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-supplypulse123}
+      POSTGRES_DB: supplypulse_demo_streamlive
+      ENVIRONMENT: demo
+      STREAMING_ENABLED: "true"
+      STREAM_MODE: factory
+      CONTINUOUS_ENABLED: "true"
+      OMP_NUM_THREADS: "1"
+
+
+volumes:
+  factory-archives:

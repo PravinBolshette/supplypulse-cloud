@@ -2,6 +2,24 @@
 
 Use this workspace to demonstrate how a sale, receipt or delay changes a planner's decisions. The factory and its customers are simulated. The optional public data service makes real Internet requests. No company credentials, orders or sales are included.
 
+## Intraday simulation
+
+The interval sets how often the worker checks for work. It can skip a check when no operation qualifies. In real-time mode each component at each warehouse has its own daily allowance for extra sales, equal to 25% of typical daily demand rounded up. The worker spreads that allowance across the day in India using staggered times for individual units. Restarting or changing the polling rate preserves recorded sales. A late start can leave a backlog of eligible demand. Accelerated mode follows its simulated operating date without waiting on the wall clock.
+
+A sale reduces available stock. Replenishment compares stock plus units on order with the higher of the configured reorder point and safety stock plus demand during supplier lead time. The worker checks for an existing order at that stockpoint on the same day. A simulated order can later dispatch. Each shipment has a daily chance of delay that does not increase with polling frequency. An eligible delayed shipment may regain one day without adding any inventory. Only physical receipts add stock. A partial receipt leaves the remaining units outstanding. In real-time mode the worker waits at least 30 minutes before following up on its own partial receipt or delay.
+
+Open Data status to see the worker state. Admins can inspect the event log under Data Health. A daily sales limit stops additional sales for that scope while the worker still checks orders and shipments. The next operating day releases a new allowance. Priority alerts can remain unchanged while other components update.
+
+## Reading live alerts and data status
+
+The inbox opens on open cases. Select ALL to include acknowledged, snoozed and resolved records. An unassigned case is available for a planner to claim. The original alert stays in the history when the plan changes.
+
+A high score can coexist with zero projected shortage. The 14-day plan uses current stock, average daily use and dated receipts. Compare actions also shows what would happen if all arrivals in that window slipped by seven days. This test leaves orders, commitments and scores unchanged. Paid actions need eligible quotes. A missing quote never counts as a free delivery.
+
+In the real-time factory, Data status shows the fraction of stockpoints scored for the latest inventory day and the last recorded scoring time in India. Scheduled job counts reflect the latest result per job. A failed maritime refresh can leave older PortWatch observations visible while inventory scoring continues.
+
+If PortWatch reports **Token required**, configure an authorized ArcGIS access token as `PORTWATCH_TOKEN` in the local, untracked environment used by Docker Compose. Recreate the `factory-scheduler` service with the same mode configuration. After the next maritime job, check the feed dates and job result. Never commit a token. The provider may publish observations after the operating day.
+
 ## Set up once
 
 Use Docker Desktop with Linux containers. Prepare the local demo `.env` using [README steps 1 and 2](README.md). Use a new PowerShell window at the repository root. Keep the same Compose project name. Pause any previous simulator, let pending events finish and stop the other SupplyPulse app services before switching databases. The steps below assume the default database username.

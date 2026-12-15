@@ -28,11 +28,11 @@ def promise_summary(data):
         return planning.notice(data["_error"])
     if "promises" not in data:
         return planning.notice("Delivery commitments are unavailable.")
-    rows = [[r[k] for k in ("order_id","due_date","promised_units","received_by_due","received","remaining")]
+    rows = [[r[k] for k in ("order_id","due_date","promised_units","received_by_due","received","remaining","status")]
             for r in data["promises"]]
     cov = data["coverage"]
     return html.Div([
-        planning.grid(["Purchase order","Due date","Promised units","Received by due date","Received to date","Still due"], rows)
+        planning.grid(["Purchase order","Due date","Promised units","Received by due date","Received to date","Still due","Commitment status"], rows)
         if rows else html.P("No delivery commitments recorded for this alert."),
         html.Div([html.P(f"Estimated stock as of {cov['as_of']} using the inventory balance dated {cov['inventory_date']}."),
                   planning.metrics(("Units on hand", planning.fmt(cov["on_hand"], precision=1)),

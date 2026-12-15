@@ -42,6 +42,35 @@ def metrics(conn):
 def router(engine, require):
     routes = APIRouter(prefix="/streaming")
 
+    import os
+
+    if os.getenv("MODE_EPOCH"):
+        from supplypulse.streaming import business, workspaces
+        from supplypulse.streaming.calendar_day import today
+
+        business.register(routes, engine, require)
+
+        @routes.get("/workspace")
+        def workspace(user=Depends(require("dashboard.read"))):
+            mode, name, epoch, speed = workspaces.current()
+            if str(epoch) != os.environ["MODE_EPOCH"] or name != engine.url.database:
+                raise HTTPException(409, "Workspace is switching")
+            with engine.connect() as conn:
+                row = conn.execute(text("""
+                    SELECT (SELECT max(date) FROM dwh.fact_inventory_daily) AS day, running,
+                    to_char((SELECT max(occurred_at) FROM serving.live_changes)
+                        AT TIME ZONE 'Asia/Kolkata','DD Mon YYYY HH24:MI:SS') AS updated
+                    FROM serving.stream_control""")).one()
+                return dict(mode=mode, label=workspaces.LABEL[mode], epoch=epoch, today=today(),
+                            speed=speed, day=row.day, running=row.running,
+                            updated=row.updated + " IST" if row.updated else "No change recorded")
+
+        @routes.post("/workspace/{action}")
+        def change_workspace(action: str, epoch: int, speed: int = 60, user=Depends(require("pipeline.manage"))):
+            if user.role != "admin":
+                raise HTTPException(403, "Administrator required")
+            return workspaces.change(action, speed, epoch)
+
     @routes.get("/status")
     @routes.get("/metrics")
     def report(user=Depends(require("lineage.read"))):
@@ -62,7 +91,7 @@ def router(engine, require):
 
     @routes.post("/simulator/{action}")
     def control(action: str, user=Depends(require("pipeline.manage"))):
-        if not enabled() or action not in {"start", "stop"}:
+        if os.getenv("OPERATING_MODE", "simulation") != "simulation" or not enabled() or action not in {"start", "stop"}:
             raise HTTPException(409, "Simulator disabled or invalid operation")
         with engine.begin() as conn:
             toggle(conn, action == "start")

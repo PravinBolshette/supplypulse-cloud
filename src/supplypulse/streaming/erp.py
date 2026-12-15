@@ -69,10 +69,12 @@ def from_upload(data):
 
 
 def rescore(conn, day):
+    from supplypulse.risk.case_updates import watch
     from supplypulse.streaming.briefing import refresh_briefing
     from supplypulse.streaming.factory import _rescore_day
     from supplypulse.streaming.processing import models
 
+    watch(conn, day, initialize=True)
     for table in (
         "features.supplier_daily",
         "features.stockpoint_daily",

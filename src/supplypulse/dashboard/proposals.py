@@ -5,6 +5,12 @@ from supplypulse.dashboard import planning
 from supplypulse.formatting import inr
 
 
+def option_title(option):
+    if option.get("action_type") == "accept_risk" or option.get("title") == "No costed intervention available":
+        return "Monitor stock and verify receipts"
+    return option["title"]
+
+
 def queue(result, manager):
     if "_error" in result:
         return planning.notice("Could not refresh proposal notifications. " + result["_error"])
@@ -18,10 +24,13 @@ def queue(result, manager):
         aid = item["alert_id"]
         who = item["submitted_by"] if manager else item["decided_by"] or "Awaiting manager"
         when = item["decided_at"] or item["submitted_at"]
+        status = (item["decision"] or "Pending").title()
+        if not item["decision"] and (item.get("status")=="resolved" or item.get("needs_review")):
+            status = "Approval blocked · review required"
         # The selected alert may already have this URL when another user makes a decision.
         entries.append([dcc.Link(f"#{aid} · {item['entity_id']}", href=f"/app/alerts?alert_id={aid}", refresh=True),
-                        item["warehouse_id"] or "Portfolio", item["title"], inr(float(item["cost"])),
-                        item["revision"], (item["decision"] or "Pending").title(), who,
+                        item["warehouse_id"] or "Portfolio", option_title(item), inr(float(item["cost"])),
+                        item["revision"], status, who,
                         when[:16].replace("T", " "), item["decision_note"] or "—"])
     return html.Div([html.H3(f"{heading} ({len(items)})"),
                      planning.grid(["Alert", "Warehouse", "Proposal", "Cost", "Revision", "Status",
@@ -36,7 +45,7 @@ def revision_details(row):
     ) if option.get(key) is not None]
     return html.Div([
         html.Strong(f"Revision {row['revision']} · {(row['decision'] or 'Pending approval').title()}"),
-        html.P(f"{option['title']} · Cost {inr(option['estimated_cost'])} · Net benefit {inr(option['net_savings'])}"),
+        html.P(f"{option_title(option)} · Cost {inr(option['estimated_cost'])} · Net benefit {inr(option['net_savings'])}"),
         html.P(" · ".join(terms)) if terms else None,
         html.Small("Historical estimate. Verify price and capacity before execution.")
         if option.get("feasibility") == "historical" else None,
@@ -65,12 +74,15 @@ def panel(alert, action, profile):
         editable = editable and latest["decision"] == "rejected" and latest["submitted_by"] == profile["user"]
     review = not planner and latest and not latest["decision"]
     if editable:
-        choices = [{"label": f"{o['title']} · {inr(o['estimated_cost'])}", "value": o["action_type"]}
+        choices = [{"label": f"{option_title(o)} · {inr(o['estimated_cost'])}", "value": o["action_type"]}
                    for o in alert.get("prescriptive_action_options") or [] if o.get("feasibility") != "unavailable"
                    and o.get("estimated_cost") is not None and o.get("net_savings") is not None]
         if not choices:
             return html.Section([*content, planning.notice("No costed action available for submission.")],
                                 className="planner-panel")
+        if [choice["value"] for choice in choices] == ["accept_risk"]:
+            content.append(html.P("Only monitoring is available. Describe who will check deliveries and when. "
+                                  "Approval authorizes no spending and does not record stock received."))
         label = "Revise and resubmit" if latest else "Submit mitigation proposal"
         heading = "Proposed action"
         note_label = "Reason and implementation plan"
@@ -87,7 +99,7 @@ def panel(alert, action, profile):
         return None
     if editable or review:
         content.append(html.Div([
-            dcc.Store(id="proposal-context", data={"aid": alert["alert_id"], "revision": action.get("proposal_version", 0)}),
+            dcc.Store(id="proposal-context", data={"aid": alert["alert_id"], "estimate_id": alert.get("estimate_id"), "revision": action.get("proposal_version", 0)}),
             planning.field(heading, dcc.Dropdown(id="proposal-choice", options=choices, placeholder="Select an option",
                                                  clearable=False)),
             planning.field(note_label, dcc.Textarea(id="proposal-note", maxLength=2000,
@@ -144,6 +156,8 @@ def register(app, api, session_user):
             if not note:
                 return "Add a reason for your proposal.", no_update
             body = dict(action_type=choice, rationale=note, previous_revision=context["revision"])
+            if context.get("estimate_id"):
+                body["estimate_id"] = context["estimate_id"]
         else:
             if choice == "rejected" and not note:
                 return "Explain what the planner should revise.", no_update

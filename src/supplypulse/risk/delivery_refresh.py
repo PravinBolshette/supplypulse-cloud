@@ -25,6 +25,9 @@ def _update(conn, table, where, values, keys):
 
 
 def _alerts(conn, day, components, suppliers):
+    from supplypulse.streaming.quotes import refresh
+
+    refresh(conn, day)
     points = stockpoint_series(conn)
     points = points[points.component_id.isin(components)]
     found = detect_alerts(add_signals(points), AlertParams.from_settings())
@@ -47,8 +50,14 @@ def _alerts(conn, day, components, suppliers):
     if len(found) or len(warnings):
         directory = pd.read_sql("SELECT supplier_id,backup_supplier_id FROM dwh.dim_supplier", conn).set_index("supplier_id")
         issue_detected_alerts(conn, found, warnings, directory, connection=conn.connection.driver_connection)
+    from supplypulse.risk.case_updates import follow_new, reverse_unconfirmed, setup, watch
+
+    setup(conn)
+    reverse_unconfirmed(conn,day)
     with conn.connection.cursor() as cur:
         resolve_recovered(cur)
+    follow_new(conn,day)
+    watch(conn,day)
 
 
 def refresh_delivery(conn, job):

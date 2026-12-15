@@ -92,7 +92,7 @@ def test_frozen_scope_requires_restore_provenance_and_keeps_runtime_failures(mon
     result = str(app.page_overview({"permissions": []}))
     assert "Frozen synthetic demonstration · 31 Oct 2026 · 6 selected components" in result
     assert "1 flagged" in result and "7 of 60 linked suppliers scored · 53 awaiting assessment" in result
-    assert "Excluded from the frozen fixture · Weather" in result and "Source checks failed for PortWatch ports" in result
+    assert "Feed freshness and source checks" not in result and "Source checks failed for PortWatch ports" in result
     assert "Critical data-quality checks passed" not in result
 
 
@@ -195,7 +195,7 @@ def test_supplier_alert_cover_uses_issue_day_inventory(db_ready):
                 assert cover["days"] == pytest.approx(expected[0])
 
 
-def test_recovery_needs_consecutive_scores_and_preserves_planner_decisions(db_ready):
+def test_recovery_needs_consecutive_scores_in_all_active_states(db_ready):
     from supplypulse.risk.alerts import AlertParams
     from supplypulse.risk.generate import resolve_recovered
 
@@ -218,13 +218,13 @@ def test_recovery_needs_consecutive_scores_and_preserves_planner_decisions(db_re
                 (component_id,warehouse_id,as_of_date,score,level)
                 SELECT 'test-recovery',warehouse_id,%s-1,10,'low' FROM serving.alerts
                 WHERE entity_id='test-recovery' AND warehouse_id <> 'B'""", (day,))
-            assert resolve_recovered(cur, policy, policy) == 1
+            assert resolve_recovered(cur, policy, policy) == 3
             assert resolve_recovered(cur, policy, policy) == 0
             cur.execute("SELECT warehouse_id,status FROM serving.alerts WHERE entity_id='test-recovery'")
-            assert dict(cur.fetchall()) == {"A": "resolved", "B": "open", "C": "acknowledged", "D": "snoozed"}
+            assert dict(cur.fetchall()) == {"A": "resolved", "B": "open", "C": "resolved", "D": "resolved"}
             cur.execute("""SELECT count(*) FROM serving.audit_log JOIN serving.alerts USING(alert_id)
                            WHERE entity_id='test-recovery' AND action='auto_resolve'""")
-            assert cur.fetchone()[0] == 1
+            assert cur.fetchone()[0] == 3
 
 
 def test_frozen_scope_reflects_added_inventory_and_public_feed(db_ready):

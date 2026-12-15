@@ -243,6 +243,13 @@ def _component_economics(eng, s, unit_cost, criticality, backup, schedule=None):
          WHERE component_id=:component_id AND warehouse_id=:warehouse_id
            AND quoted_on <= :as_of AND valid_until >= :as_of AND revised_eta > :as_of
     """), eng, params={**params, "as_of": as_of})
+    if offers.quote_id.str.startswith("SIMQ-").any():
+        from supplypulse.streaming.quotes import enabled
+        if not enabled():
+            offers = offers[~offers.quote_id.str.startswith("SIMQ-")]
+        elif not backup:
+            backup = next((r.source_id for r in offers.itertuples()
+                           if r.quote_id.startswith("SIMQ-") and r.source_id.startswith("SIM-RESERVE-")), None)
     quotes = tuple(InterventionQuote(**r) for r in offers.to_dict("records"))
     loss = calculate_expected_loss(s.p_stockout_14d, plan.avg_daily_usage, plan.on_hand, unit_cost, criticality, plan=plan)
     actions = generate_prescriptive_actions(loss["expected_loss_inr"], loss["units_short"], unit_cost, backup, criticality,
@@ -282,9 +289,9 @@ def resolve_recovered(cur, component_policy=None, supplier_policy=None):
         cur.execute(f"""
             WITH snapshot AS (SELECT max(date) AS day FROM dwh.fact_inventory_daily),
             recovered AS (
-                UPDATE serving.alerts a SET status='resolved', resolved_at=snapshot.day
+                UPDATE serving.alerts a SET status='resolved', resolved_at=snapshot.day, snoozed_until=NULL
                 FROM snapshot
-                WHERE a.status='open' AND NOT a.is_shadow AND a.entity_type=%(kind)s
+                WHERE a.status IN ('open','acknowledged','snoozed') AND NOT a.is_shadow AND a.entity_type=%(kind)s
                   AND a.as_of_date <= snapshot.day - %(days)s
                   AND (SELECT count(DISTINCT r.as_of_date) FROM {source}
                        AND r.as_of_date > snapshot.day - %(days)s AND r.as_of_date <= snapshot.day

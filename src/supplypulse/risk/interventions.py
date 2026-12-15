@@ -48,6 +48,15 @@ class StockPlan:
     def uncertain_inbound(self) -> bool:
         return any(r.quantity is None or (r.quantity > 0 and (r.eta is None or r.eta <= self.as_of)) for r in self.receipts)
 
+    def delayed_plan(self):
+        """Stress only dated future receipts, leaving the real plan and quotes unchanged."""
+        pending = [r for r in self.receipts if r.eta and self.as_of < r.eta <= self.as_of + timedelta(days=self.horizon_days)
+                   and r.quantity and r.quantity > 0]
+        if not pending:
+            return None
+        delayed = tuple(replace(r, eta=r.eta + timedelta(days=7)) for r in pending)
+        return replace(self, receipts=delayed)
+
     def shortage(self, receipts: tuple[Receipt, ...] | None = None) -> Shortage:
         """Supply arrives at the start of its ETA day. Missed demand is lost that day."""
         arrivals = defaultdict(float)

@@ -5,7 +5,7 @@ from datetime import datetime, timezone
 from dash import dcc, html
 
 from supplypulse.dashboard import planning
-from supplypulse.formatting import inr_short
+from supplypulse.formatting import inr, inr_short
 
 
 def scope_controls(locations, selected):
@@ -53,6 +53,7 @@ def priority_queue(snapshot, current, warehouse):
         point = alert.get("current") or {}
         level = point.get("level")
         amount = point.get("expected_loss")
+        delay = point.get("delay_test") or {}
         score = point.get("score")
         cover = [planning.fmt(point.get("cover"), " days", 1)]
         if not component and point.get("component_id"):
@@ -68,8 +69,9 @@ def priority_queue(snapshot, current, warehouse):
                      html.Meter(value=score, min=0, max=100, title="Risk score out of 100") if score is not None else None],
                     className="ov-score"),
             html.Td(score_change(alert.get("score"), score)),
-            html.Td([html.Strong(inr_short(amount) if amount is not None else "Unavailable"),
-                     html.Small("Stockout loss" if component else "Supplier exposure")]),
+            html.Td([html.Strong(inr(amount) + " planned" if delay and amount is not None else inr_short(amount) if amount is not None else "Unavailable"),
+                     html.Small(f"7 days late · {inr(delay['expected_loss'])} · {delay['units']:g} units short")
+                     if delay.get("expected_loss") is not None else html.Small("Stockout loss" if component else "Supplier exposure")]),
             html.Td(cover, title="Stock on hand divided by average daily usage"),
             html.Td(dcc.Link("Investigate", href=f"/app/alerts?alert_id={alert['alert_id']}", className="ov-link")),
         ]))

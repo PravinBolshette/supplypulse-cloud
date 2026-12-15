@@ -5,7 +5,7 @@ from fastapi import HTTPException
 from sqlalchemy import text
 
 from supplypulse.risk.planning_context import component_context, stock_plan, supplier_context
-from supplypulse.risk.prescriptive import calculate_expected_loss
+from supplypulse.risk.prescriptive import calculate_expected_loss, delay_test
 from supplypulse.risk.receipts import outstanding_receipts
 from supplypulse.streaming.control import factory_mode
 
@@ -28,7 +28,7 @@ def attach_current_metrics(conn, alerts, day, warehouse):
     if not alerts:
         return
     inventory = pd.read_sql(text("""
-        SELECT i.date,i.component_id,i.warehouse_id,i.on_hand,i.avg_daily_usage,
+        SELECT i.date,i.component_id,i.warehouse_id,i.on_hand,i.avg_daily_usage,i.safety_stock,
                c.unit_cost,c.criticality,r.score,r.level,r.p_stockout_14d,
                i.on_hand::float / NULLIF(i.avg_daily_usage,0) AS cover
         FROM dwh.fact_inventory_daily i
@@ -83,6 +83,8 @@ def attach_current_metrics(conn, alerts, day, warehouse):
                     or point.criticality not in ("A", "B", "C")):
                 continue
             plan = stock_plan(day, point.on_hand, point.avg_daily_usage, lots)
+            current.update(on_hand=point.on_hand, safety_stock=getattr(point, "safety_stock", None),
+                           delay_test=delay_test(plan, point.p_stockout_14d, point.unit_cost, point.criticality))
             loss = calculate_expected_loss(point.p_stockout_14d, plan.avg_daily_usage, plan.on_hand,
                                            point.unit_cost, point.criticality, plan=plan)
             current["expected_loss"] = loss["expected_loss_inr"]

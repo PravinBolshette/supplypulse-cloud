@@ -1,10 +1,12 @@
 """Planner action tracking, kept separate from dashboard page routing."""
+from urllib.parse import urlencode
+
 from dash import dcc, html
 
 from supplypulse.formatting import inr
 
 
-def action_panel(action, deliveries, can_edit):
+def action_panel(action, deliveries, can_edit, stockpoint=None):
     next_states = action.get("next_states", []) if can_edit else []
     fields = [("Owner", action.get("owner")), ("Due", action.get("due_date")),
               ("ERP reference", action.get("workflow_reference")), ("Observed result", action.get("observed_result"))]
@@ -13,16 +15,22 @@ def action_panel(action, deliveries, can_edit):
     state = action.get("state") or "unavailable"
     receipts = deliveries.get("deliveries") or []
     return html.Details([
-        html.Summary("Implementation tracking and delivery receipts"),
+        html.Summary("Implementation tracking and alert notifications"),
         html.P(action["_error"], role="alert") if "_error" in action else html.P([
             "Current state: ", html.Strong("Awaiting proposal" if state == "proposed" and not action.get("proposal_version")
-                                            else state.replace("_", " ")),
+                                            else "Awaiting manager review" if state == "proposed" else state.replace("_", " ")),
         ]),
         html.P("A manager must approve an action before implementation can be assigned.") if state == "proposed" else None,
         html.Dl([html.Div([html.Dt(label), html.Dd(value)]) for label, value in fields if value is not None]),
+        html.H4("Alert notification delivery"),
+        html.P("These messages track notifications only. Goods received are recorded in Inventory & Demand."),
+        html.P("Sending is disabled in this workspace. Pending notifications have not been sent.")
+        if any(r.get("sending_disabled") for r in receipts) else None,
         html.P(deliveries["_error"], role="alert") if "_error" in deliveries else
         html.Ul([html.Li(f"{r['channel']}: {r['status']} ({r['attempts']} attempts)")
-                 for r in receipts]) if receipts else html.P("No recorded deliveries."),
+                 for r in receipts]) if receipts else html.P("No alert notifications recorded."),
+        dcc.Link("Check inventory and record a delivery", href="/app/inventory?" + urlencode(stockpoint))
+        if stockpoint else None,
         html.Div([
             dcc.Store(id="action-alert", data=action.get("alert_id")),
             html.Label("Next action state", htmlFor="action-next-state"),

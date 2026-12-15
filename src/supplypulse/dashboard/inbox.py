@@ -26,9 +26,16 @@ def fetch(api, selected, page, size=PAGE_SIZE):
 
 
 def figures(row):
-    live = row["entity_type"] in ("component", "supplier") and row["status"] != "resolved" and not row.get("is_shadow")
+    live = row.get("entity_type") in ("component", "supplier") and row.get("status") != "resolved" and not row.get("is_shadow")
     source = (row.get("current") or {}) if live else row
     return source.get("planning_context") or {}, source.get("expected_loss"), live
+
+
+def delay_for(row):
+    """Only current component cases have a comparable delivery scenario."""
+    if row.get("entity_type") == "component" and figures(row)[2]:
+        return (row.get("current") or {}).get("delay_test") or {}
+    return {}
 
 
 def export_snapshot(api, selected):

@@ -59,7 +59,7 @@ button, summary { cursor: pointer; }
 .sp-account strong, .sp-account small { display: block; overflow-wrap: anywhere; }
 .sp-account strong { font-size: .83rem; } .sp-account small { color: #b5c9c4; font-size: .75rem; }
 .sp-main { min-width: 0; flex: 1; }
-.sp-topbar { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 13px clamp(18px, 3vw, 50px); background: #fff; border-bottom: 1px solid var(--border-subtle); }
+.sp-topbar { position: relative; z-index: 20; flex-wrap: wrap; display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 13px clamp(18px, 3vw, 50px); background: #fff; border-bottom: 1px solid var(--border-subtle); }
 .sp-breadcrumb, .sp-top-actions { display: flex; align-items: center; gap: 12px; }
 .sp-breadcrumb { font-size: .8rem; color: var(--text-muted); }
 .sp-breadcrumb strong { font-weight: 600; color: var(--text-primary); }
@@ -73,7 +73,7 @@ button, summary { cursor: pointer; }
 .sp-status-dot.good { background: #008462; } .sp-status-dot.busy { background: #9c6400; } .sp-status-dot.error { background: #ad3544; }
 .sp-chevron { width: 6px; height: 6px; border: solid currentColor; border-width: 0 1.5px 1.5px 0; transform: translateY(-2px) rotate(45deg); }
 .sp-status[open] .sp-chevron { transform: translateY(2px) rotate(225deg); }
-.sp-status dl { position: absolute; z-index: 15; right: 0; width: min(265px, 78vw); margin: 8px 0 0; background: #fff; border: 1px solid var(--border-subtle); border-radius: 12px; box-shadow: var(--shadow-elevated); padding: 7px 16px; }
+.sp-status dl { position: absolute; z-index: 15; right: 0; width: min(380px, 78vw); white-space: normal; max-height: 78vh; overflow-y: auto; margin: 8px 0 0; background: #fff; border: 1px solid var(--border-subtle); border-radius: 12px; box-shadow: var(--shadow-elevated); padding: 7px 16px; }
 .sp-status dl div { display: flex; justify-content: space-between; gap: 12px; padding: 8px 0; border-bottom: 1px solid #eaf0ed; }
 .sp-status dl div:last-child { border: none; }
 .sp-status dd { margin: 0; font-weight: 650; text-align: right; }
@@ -195,7 +195,7 @@ button, summary { cursor: pointer; }
 }
 @media (max-width: 560px) {
   .sp-breadcrumb > span, .sp-breadcrumb-slash { display: none; }
-  .sp-top-actions { gap: 9px; }
+  .sp-top-actions { gap: 9px; flex-wrap: wrap; }
   .sp-signout { padding-left: 9px; }
   .sp-content { padding: 20px 14px 35px; }
   .sp-row { gap: 8px; } .sp-stat { flex-basis: 135px; }

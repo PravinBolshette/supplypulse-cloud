@@ -166,6 +166,25 @@ def test_inventory_prefers_next_future_receipt_and_discloses_overdue_eta():
     assert len(view["stock-metrics"].children.children) == 6 and "Model details" in str(view)
 
 
+def test_viewer_alerts_only_request_readable_sections(monkeypatch):
+    profile = {"role": "viewer", "permissions": ["dashboard.read", "evidence.read"]}
+    calls = []
+
+    def api(path):
+        calls.append(path)
+        return {"alert": {"alert_id": 1355, "entity_type": "component", "entity_id": "C246", "warehouse_id": "W01"}}
+
+    monkeypatch.setattr(app, "api", api)
+    monkeypatch.setattr(app, "_get_session_user", lambda: profile)
+    shell = str(app.page_alerts(profile))
+    detail = str(app.alert_detail(1355))
+    assert "alerts-refresh-trigger" in shell and "alert-evidence" in detail
+    for label in ("Decision history", "Record a decision", "Implementation tracking", "op-note",
+                  "#record-decision", "#decision-history"):
+        assert label not in shell + detail
+    assert not any(path.endswith(("/deliveries", "/history", "/action")) for path in calls)
+
+
 def test_decision_history_entry_contains_persisted_context(monkeypatch):
     def api(path):
         if path.endswith("/history"):

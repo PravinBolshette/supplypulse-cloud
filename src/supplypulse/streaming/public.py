@@ -3,6 +3,7 @@
 import hashlib
 import io
 import json
+import os
 import re
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -35,7 +36,9 @@ LIMITS = {
 
 def fetch(url, **params):
     try:
-        response = requests.get(url, params=params, timeout=(5, 22))
+        token = os.getenv("PORTWATCH_TOKEN") if url.startswith(ARCGIS) else None
+        options = {"headers": {"X-Esri-Authorization": "Bearer " + token}, "allow_redirects": False} if token else {}
+        response = requests.get(url, params=params, timeout=(5, 22), **options)
     except requests.ReadTimeout:
         # The LPI query can take longer when World Bank builds a fresh result.
         if not url.startswith("https://api.worldbank.org/"):
@@ -82,6 +85,10 @@ def weather(locations, today, days=30):
     return rows
 
 
+class PortWatchAccessRequired(ValueError):
+    """The provider now requires authorization for this layer."""
+
+
 class PortWatchRateLimit(ValueError):
     """ArcGIS may return a quota error in an HTTP 200 response."""
 
@@ -126,6 +133,8 @@ def ports(ids, choke, days=1):
         if data.get("error"):
             if isinstance(data["error"], dict) and data["error"].get("code") == 429:
                 raise PortWatchRateLimit("PortWatch quota exceeded")
+            if isinstance(data["error"], dict) and data["error"].get("code") in (498,499):
+                raise PortWatchAccessRequired("PortWatch requires a valid access token")
             raise ValueError("PortWatch query rejected")
         if data.get("exceededTransferLimit"):
             raise ValueError("Incomplete PortWatch page")
@@ -236,7 +245,7 @@ def latest(rows):
     return list(values.values())
 
 
-def refresh(engine, force=False, *, archive_only=False):
+def refresh(engine, force=False, *, archive_only=False, names=None):
     """Archive an extended window on request without publishing it to the live feed."""
     days, months = (90, 120) if archive_only else (30, 24)
     today = datetime.now(timezone.utc).date()
@@ -318,6 +327,10 @@ def refresh(engine, force=False, *, archive_only=False):
             reason = type(exc).__name__ + (
                 " " + str(exc.response.status_code) if getattr(exc, "response", None) is not None else ""
             )
+            if isinstance(exc, PortWatchAccessRequired):
+                reason = "PortWatch requires an access token"
+            elif reason == "HTTPError 429":
+                reason = "Provider rate limit (429)"
             if archive_only:
                 return name, reason, 0
             with engine.begin() as c:
@@ -328,7 +341,7 @@ def refresh(engine, force=False, *, archive_only=False):
                 )
             return name, reason, 0
 
-    due = [n for n in tasks if archive_only or force or n not in recent]
+    due = [n for n in tasks if (names is None or n in names) and (archive_only or force or n not in recent)]
     with ThreadPoolExecutor(4) as pool:
         return list(pool.map(update, due))
 

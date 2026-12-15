@@ -57,17 +57,17 @@ def train_stockout(frame, min_rows=500):
     )
 
 
-def monitor(engine):
+def monitor(engine, *, train=True, force=False):
     from supplypulse.models.monitoring import calibration_metrics
 
     with engine.connect() as c:
         day = c.scalar(text("SELECT max(date) FROM dwh.fact_inventory_daily"))
-        if not day or c.scalar(
+        if not day or (not force and c.scalar(
             text("""SELECT 1 FROM serving.live_training
                 WHERE as_of_date=:d AND NOT EXISTS(
                 SELECT 1 FROM serving.scoring_runs WHERE scored_at>live_training.created_at)"""),
             dict(d=day),
-        ):
+        )):
             return
         previous = c.scalar(text("SELECT max(as_of_date) FROM serving.live_training WHERE candidate IS NOT NULL"))
         days = c.scalar(
@@ -126,7 +126,7 @@ def monitor(engine):
                 report["retrain_recommended"] = True
                 report["trigger_reasons"].append(f"Distribution change in {feature}")
         report["drift_status"] = "simulation_windows"
-    eligible = days >= 21 and (previous is None or (day - previous).days >= 14)
+    eligible = train and days >= 21 and (previous is None or (day - previous).days >= (7 if force else 14))
     candidate = train_stockout(frame) if eligible else None
     if candidate:
         from supplypulse.models.score import StockpointModel
@@ -185,11 +185,13 @@ def main():
         while True:
             lock.execute(text("SELECT 1"))
             lock.commit()
-            jobs = [apply_ready, monitor, refresh_briefing]
+            scheduled = os.getenv("AIRFLOW_MANAGED") == "true" and os.getenv("OPERATING_MODE") == "real"
+            jobs = [apply_ready, refresh_briefing] if scheduled else [apply_ready, monitor, refresh_briefing]
             if time.monotonic() >= next_scan:
                 next_scan = time.monotonic() + 10
-                jobs.append(files)
-                if os.getenv("PUBLIC_SYNC") == "true":
+                if os.getenv("OPERATING_MODE", "real") == "real":
+                    jobs.append(files)
+                if not scheduled and os.getenv("PUBLIC_SYNC") == "true":
                     jobs.append(refresh)
             for job in jobs:
                 task = pending.get(job)

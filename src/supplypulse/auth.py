@@ -11,6 +11,7 @@ import hashlib
 import hmac
 import json
 import logging
+import os
 import time
 from typing import Literal
 
@@ -211,6 +212,8 @@ def create_access_token(
         "iat": int(time.time()),
         "exp": int(time.time()) + expires_in_seconds,
     }
+    if os.getenv("MODE_EPOCH"):
+        payload["workspace"] = os.environ["MODE_EPOCH"]
     if email:
         payload["email"] = email
     if full_name:
@@ -259,6 +262,9 @@ def verify_access_token(token: str, secret: str | None = None) -> UserContext:
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Could not decode token payload",
         ) from None
+
+    if os.getenv("MODE_EPOCH") and payload.get("workspace") != os.environ["MODE_EPOCH"]:
+        raise HTTPException(401, "Workspace changed. Sign in again.")
 
     # Check expiration
     if payload.get("exp") and time.time() > payload["exp"]:

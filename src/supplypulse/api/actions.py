@@ -1,4 +1,5 @@
 """Human-owned mitigation lifecycle and notification delivery receipts."""
+import os
 from contextlib import closing
 from datetime import date
 from typing import Literal
@@ -108,7 +109,12 @@ def build_router(require_permission, get_alert, audit):
             with conn.cursor() as cur:
                 cur.execute("SELECT notification_id,channel,status,attempts,next_retry_at,delivered_at "
                             "FROM serving.notification_outbox WHERE alert_id=%s", (alert_id,))
-                return {"deliveries": [dict(zip([d[0] for d in cur.description], row)) for row in cur.fetchall()]}
+                items = [dict(zip([d[0] for d in cur.description], row)) for row in cur.fetchall()]
+                if os.getenv("ERP_PILOT_WAREHOUSE") or os.getenv("ALERT_DELIVERY_ENABLED", "false").lower() != "true":
+                    for item in items:
+                        if item["status"] == "pending":
+                            item["sending_disabled"] = True
+                return {"deliveries": items}
         finally:
             conn.close()
 

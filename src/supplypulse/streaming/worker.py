@@ -80,9 +80,18 @@ def produce(engine, producer):
                 state = conn.execute(text("SELECT * FROM serving.stream_control")).mappings().one()
             now = time.monotonic()
             if now >= beat:
+                if os.getenv("MODE_EPOCH"):
+                    from supplypulse.streaming.workspaces import current
+
+                    new_interval = current()[3]
+                    if new_interval != interval:
+                        due = min(due, now + new_interval) if not state.running else now + new_interval
+                        interval = new_interval
                 producer.list_topics(timeout=4)
                 heartbeat(engine, "producer", "running" if state.running else "paused")
                 beat = now + 3
+            if not state.running:
+                due = 0
             if not state.running or now < due:
                 stop.wait(0.25)
                 continue

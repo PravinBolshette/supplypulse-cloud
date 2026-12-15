@@ -129,9 +129,9 @@ def _arrivals(conn, day, stamp, seed):
     return received, receipts
 
 
-def _dispatch(conn, day, stamp):
+def _dispatch(conn, day, stamp, order_id=None):
     # Reuse the last known lane and carrier for this supplier when available.
-    params = dict(day=day, stamp=stamp)
+    params = dict(day=day, stamp=stamp, target=order_id)
     ships = (
         conn.execute(
             text("""INSERT INTO dwh.fact_shipments
@@ -147,7 +147,9 @@ def _dispatch(conn, day, stamp):
           WHERE prev.supplier_id=o.supplier_id AND prev.warehouse_id=o.warehouse_id AND s.ship_date<:day
           ORDER BY s.ship_date DESC,s.shipment_id LIMIT 1) l ON true
         WHERE ((o.source='factory_simulation' AND o.status='open') OR o.status='partial')
-        AND o.po_date<:day AND coalesce(o.qty_received,0)<o.qty_ordered
+        AND ((cast(:target AS text) IS NULL AND o.po_date<:day)
+             OR (o.order_id=:target AND o.po_date<=:day))
+        AND coalesce(o.qty_received,0)<o.qty_ordered
         AND (o.source_updated_at IS NULL OR o.source_updated_at<:stamp)
         AND NOT EXISTS (SELECT 1 FROM dwh.fact_shipments s WHERE s.order_id=o.order_id
             AND (s.actual_arrival IS NULL OR s.shipment_id='SH-'||o.order_id))
@@ -351,6 +353,9 @@ def advance(conn, prior, seed, model, run_id):
     current = conn.scalar(text("SELECT max(date) FROM dwh.fact_inventory_daily"))
     if current != prior:
         raise ValueError("Factory event does not follow the last completed day")
+    from supplypulse.risk.case_updates import watch
+
+    watch(conn, prior, initialize=True)
     day = prior + timedelta(days=1)
     stamp = datetime.combine(day, time.min, tzinfo=timezone.utc)
     received, receipts = _arrivals(conn, day, stamp, seed)

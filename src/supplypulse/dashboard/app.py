@@ -32,7 +32,7 @@ from dash import ALL, MATCH, Dash, Input, Output, Patch, State, callback_context
 from flask import abort, has_request_context, request, session
 from plotly.utils import PlotlyJSONEncoder
 
-from supplypulse.dashboard import inbox, live, planning, proposals, stream, warehouse_work
+from supplypulse.dashboard import case_updates, inbox, live, planning, proposals, stream, warehouse_work
 from supplypulse.dashboard.decision_view import (
     alert_header,
     compare_actions,
@@ -141,6 +141,8 @@ def api(path: str, method: str = "get", token_override: str | None = None, **kw)
     """Call FastAPI using ONLY the authenticated employee's bearer token (no shared global fallback)."""
     tok = token_override if token_override is not None else _get_session_token()
     headers = dict(kw.pop("headers", {}) or {})
+    if os.getenv("MODE_EPOCH"):
+        headers["X-Workspace-Epoch"] = os.environ["MODE_EPOCH"]
     if tok:
         headers["Authorization"] = f"Bearer {tok}"
     try:
@@ -377,10 +379,20 @@ def fig_evidence(ev):
     f = go.Figure()
     for typ, g in d.groupby("signal_type"):
         f.add_trace(go.Scatter(
-            x=g.event_time, y=[typ] * len(g), mode="markers", name=typ, text=g.description,
+            x=g.event_time, y=[typ.replace("_", " ")] * len(g), mode="markers", name=typ, text=g.description,
             hovertemplate="%{x|%d %b %Y}<br>%{text}<extra></extra>",
             marker=dict(size=[10 + 35 * (c or 0) for c in g.contribution], color=colors.get(typ, "#999"), symbol="diamond" if typ == "risk_change" else "circle"),
         ))
+    days = d.event_time.dt.normalize().dropna().drop_duplicates().sort_values()
+    f.update_xaxes(type="date", tickformat="%d %b %Y", automargin=True)
+    if len(days) == 1:
+        day = days.iloc[0]
+        pad = pd.Timedelta(hours=12)
+        f.update_xaxes(range=[day - pad, day + 2 * pad if d.event_time.max() > day else day + pad],
+                       tickmode="array", tickvals=[day])
+    elif len(days) > 1:
+        f.update_xaxes(tickmode="array", tickvals=days.iloc[::max(1, (len(days) + 3) // 4)].tolist())
+    f.update_yaxes(automargin=True)
     return f.update_layout(title="Disruption Evidence Timeline", showlegend=False, height=360)
 
 
@@ -390,7 +402,8 @@ def fig_drivers(ev):
 
 # ----------------------------------------------------------------------------- Workspace Shell (Topbar + Sidebar)
 def build_topbar_badges():
-    p_runs = api("/v1/pipeline/runs?limit=1")
+    ops = api("/v1/continuous/operations-status") if continuous_ui() else {}
+    p_runs = {} if ops else api("/v1/pipeline/runs?limit=1")
     dq = api("/v1/dq/status")
     runs = p_runs.get("runs") or []
     status = str(runs[0].get("status") or "unknown").lower() if runs else ""
@@ -399,12 +412,35 @@ def build_topbar_badges():
     details = {"Environment": os.getenv("ENVIRONMENT", "demo").title(), "Pipeline": pipeline,
                "ERP snapshot": "Unavailable", "Weather": "Unavailable", "PortWatch ports": "Unavailable",
                "PortWatch chokepoints": "Unavailable"}
+    if ops:
+        details["Environment"] = {"real": "Real-time · synthetic", "simulation": "Simulation · synthetic",
+                                  "history": "Historical · synthetic"}.get(os.getenv("OPERATING_MODE"), "Synthetic factory")
+        total, scored = ops.get("total", 0), ops.get("scored", 0)
+        details["Pipeline"] = f"{scored}/{total} stockpoints scored" if total else "No current scores"
+        tone = "good" if total and total == scored else "error"
+        if failed(ops):
+            details["Pipeline"] = "Status unavailable"
+        if ops.get("last_ist"):
+            details["Last scoring run"] = ops["last_ist"] + " IST"
+        if ops.get("activity"):
+            details["Simulation"] = ops["activity"]
+            if ops["activity"] == "Worker offline":
+                tone = "error"
+        jobs = ops.get("jobs") or {}
+        if jobs.get("total"):
+            details["Scheduled jobs"] = f"{jobs['failed']} failed · {jobs['running']} running · {jobs['total']} total"
+            if jobs["failed"]:
+                tone = "error"
     for feed in dq.get("freshness") or []:
         source = str(feed.get("source", ""))
         if source == "ERP inventory" and feed.get("last_date"):
             details["ERP snapshot"] = fmt_date(str(feed["last_date"])[:10])
         if source in ("Weather", "PortWatch ports", "PortWatch chokepoints"):
             details[source] = _format_lag_text(feed)
+    for name, message in ops.get("errors", {}).items():
+        if name in details:
+            details[name] += " · " + message
+            tone = "error"
     return html.Details([
         html.Summary([html.Span(className=f"sp-status-dot {tone}"), "Data status", html.I(className="sp-chevron")]),
         html.Dl([html.Div([html.Dt(name), html.Dd(value)]) for name, value in details.items()]),
@@ -514,46 +550,15 @@ def overview_sections(user_prof, warehouse, o, top_alerts, sm, s, dq, ports, cli
                           "alerts", alert_id=alert["alert_id"]), f" — {finding}."
         ]))
 
-    warnings = []
-    for label, resp in [("Overview", o), ("Alert queue", top_alerts), ("Supplier Feed", s), ("Data Quality", dq)]:
-        if failed(resp):
-            warnings.append(f"{label} unavailable ({resp.get('_error', 'error')})")
-
-    stale_sources = []
     fixture = o.get("demo_scope") or {}
-    excluded = []
-    failed_feeds = []
-    if not failed(dq) and "freshness" in dq:
-        for row_f in dq["freshness"]:
-            st = str(row_f.get("status", ""))
-            if st == "MISSING" and row_f.get("source") in fixture.get("excluded_feeds", []):
-                excluded.append(row_f["source"])
-            elif st.upper() in ("FAILED", "ERROR"):
-                failed_feeds.append(str(row_f.get("source") or "Unknown feed"))
-            elif st in ("LAG", "MISSING"):
-                stale_sources.append(f"{row_f.get('source', 'Feed')} ({_format_lag_text(row_f)})")
-
-    freshness_known = (not failed(dq) and bool(dq.get("freshness"))
-                       and all(str(r.get("status", "")) in ("CURRENT", "AHEAD", "LAG", "MISSING") for r in dq["freshness"]))
-    if not freshness_known:
-        freshness_banner = html.P("Data freshness unknown. Checks are unavailable or incomplete.")
-    elif stale_sources:
-        freshness_banner = html.P(f"Delayed or missing feeds as of {fmt_date(o.get('as_of_date'))} · " + ", ".join(stale_sources[:5]))
-    elif excluded:
-        freshness_banner = None
-    else:
-        freshness_banner = html.P(f"Available feed dates meet the freshness threshold for {fmt_date(o.get('as_of_date'))}.")
-
+    failed_feeds = [str(row.get("source") or "Unknown feed") for row in dq.get("freshness") or []
+                    if str(row.get("status", "")).upper() in ("FAILED", "ERROR")]
     critical_failures = [c for c in dq.get("checks", [])
                          if not c.get("passed") and not str(c.get("details", "")).startswith("[WARNING]")]
-    quality_known = not failed(dq) and bool(dq.get("checks"))
     quality_banner = html.Div(
-        ("BLOCKED: critical data-quality checks failed. Investigate " +
-         ", ".join(str(c.get("check_name", "unknown check")) for c in critical_failures[:5]))
-        if critical_failures else ("Available snapshot checks passed" if quality_known and dq.get("demo_scope")
-                                  else "Critical data-quality checks passed" if quality_known
-                                  else "Critical data quality unknown. Checks unavailable."),
-        className="ov-notice ov-failed" if critical_failures else "ov-notice")
+        "BLOCKED: critical data-quality checks failed. Investigate " +
+        ", ".join(str(c.get("check_name", "unknown check")) for c in critical_failures[:5]),
+        className="ov-notice ov-failed", role="alert") if critical_failures else None
 
     can_gen_summary = _has_perm(user_prof, "summary.generate")
     exposure = o.get("demand_value_14d_at_high_risk_stockpoints")
@@ -573,9 +578,12 @@ def overview_sections(user_prof, warehouse, o, top_alerts, sm, s, dq, ports, cli
             supplier_coverage += f" · {total - scored} awaiting assessment"
     if not warehouse and total is not None and o.get("supplier_directory_total", 0) > total:
         supplier_coverage += f" · {o['supplier_directory_total'] - total} directory entries without links"
+    high_count = o.get("high_risk_stockpoints")
+    open_count = o.get("stockpoints_with_open_alerts")
     cards = html.Dl([
         metric("Stockpoints with open alerts", o.get("stockpoints_with_open_alerts", "Unavailable"),
-               "High or critical parts at the selected warehouses"),
+               f"Of {high_count} at risk · {high_count - open_count} without an open alert"
+               if high_count is not None and open_count is not None else "High or critical parts at the selected warehouses"),
         metric("Stockpoints at risk", html.Button(
             planning.fmt(o["high_risk_stockpoints"]) if o.get("high_risk_stockpoints") is not None else "Unavailable",
             id="stockpoint-count", n_clicks=clicks, disabled=o.get("high_risk_stockpoints") is None,
@@ -587,7 +595,8 @@ def overview_sections(user_prof, warehouse, o, top_alerts, sm, s, dq, ports, cli
                (f" · Open high/critical supplier alerts: {o['actionable_supplier_alerts']}"
                 if not warehouse and "actionable_supplier_alerts" in o else "")),
         metric("Estimated exposure", inr_short(exposure) if exposure is not None else "Unavailable",
-               "14 days of demand at high-risk stockpoints"),
+               f"14-day demand value at {high_count} at-risk stockpoints · includes stock covered by deliveries"
+               if high_count is not None else "14 days of demand at high-risk stockpoints"),
     ], className="ov-metrics")
 
     summary_box = html.Div([
@@ -597,28 +606,21 @@ def overview_sections(user_prof, warehouse, o, top_alerts, sm, s, dq, ports, cli
         html.Span(id="summary-msg", role="status"),
     ])
     df_sup = pd.DataFrame(s.get("suppliers", [])) if not failed(s) else pd.DataFrame()
-    source_detail = html.Details([
-        html.Summary("Feed freshness and source checks" + (" · checks unavailable" if not quality_known else "")),
-        html.Div([
-            html.P(("Outside this simulation · " if fixture.get("factory") else "Excluded from the frozen fixture · ") + ", ".join(excluded)) if excluded else None,
-            freshness_banner, None if critical_failures else quality_banner,
-            html.Ul([html.Li(w) for w in warnings]) if warnings else None,
-        ], className="ov-detail-body"),
-    ])
     snapshot_date = fmt_date(o.get("as_of_date")).replace("-", " ")
-    mode_label = "Simulated factory" if fixture.get("factory") else "Frozen synthetic demonstration"
+    mode_label = {"real": "Real-time synthetic factory", "history": "Historical synthetic data",
+                  "simulation": "Simulated factory"}.get(os.getenv("OPERATING_MODE")) or (
+        "Simulated factory" if fixture.get("factory") else "Frozen synthetic demonstration")
     scope_text = (f"{mode_label} · {snapshot_date} · {fixture['components']} selected components"
                   if fixture else f"{os.getenv('ENVIRONMENT', 'demo').title()} data · snapshot {snapshot_date}")
     metrics = [
         err(o) if failed(o) else None,
-        quality_banner if critical_failures else None,
+        quality_banner,
         html.Div("Source checks failed for " + ", ".join(failed_feeds), className="ov-notice ov-failed", role="alert")
         if failed_feeds else None,
         cards,
     ]
     scope = dict(warehouse_id=warehouse, as_of=str(o["as_of_date"])[:10] if o.get("as_of_date") else None)
     secondary = [
-        source_detail,
         html.Details([html.Summary("Portfolio supplier scores and logistics map · all warehouses"),
                       html.Div([graph(fig_suppliers_bar(df_sup), 360) if not df_sup.empty else
                                 html.P("Supplier scores unavailable for this view."),
@@ -740,14 +742,16 @@ def _group_alerts_by_supplier(df: pd.DataFrame, snapshot=None) -> pd.DataFrame:
         oldest = open_dates.min() if not open_dates.empty else grp["created_dt"].min()
         age_days = max(0, (ref_dt.date() - oldest.date()).days) if pd.notna(oldest) and pd.notna(ref_dt) else None
         largest = grp["expected_loss"].max() if "expected_loss" in grp.columns else None
+        delayed = grp["delay_loss"].max() if "delay_loss" in grp else None
         grouped.append({
+            "largest_7d_delay_inr": inr(delayed) if pd.notna(delayed) else "No delay test",
             "supplier_id": sup_id,
             "total_alerts": int(len(grp)),
             "open_alerts": int(open_mask.sum()),
             "high_or_critical": int(grp.get("display_level", grp["new_level"]).isin(["high", "critical"]).sum()),
             "oldest_alert": str(oldest.date()) if pd.notna(oldest) else "-",
             "max_age_days": age_days,
-            "largest_case_inr": inr_short(largest) if pd.notna(largest) else "Unavailable",
+            "largest_case_inr": inr(largest) if pd.notna(largest) else "Unavailable",
         })
     out = pd.DataFrame(grouped)
     return out.sort_values(["open_alerts", "max_age_days"], ascending=False).reset_index(drop=True)
@@ -783,12 +787,13 @@ def page_alerts(user_prof: dict):
                           className="planner-bulk-options"),
             html.Button("Acknowledge selected alerts", id="btn-bulk-ack", n_clicks=0, className="sp-btn"),
         ], hidden=not can_ack),
-        html.P("Your role has read-only access.") if not (can_ack or can_appr or can_res) else None,
         dcc.ConfirmDialog(id="op-confirm", message=""),
         html.Div(id="op-result", role="status", style={"marginTop": 8, "fontWeight": 600}),
         dcc.Store(id="op-pending"),
-        dcc.Store(id="alerts-refresh-trigger", data=0),
-    ], className="planner-panel", id="record-decision")
+    ], className="planner-panel", id="record-decision") if can_ack or can_appr or can_res else (
+        # The inbox callback also supplies the bulk checklist options.
+        html.Div(dcc.Checklist(id="bulk-ack-ids", options=[], value=[]), hidden=True)
+    )
 
     audit_panel = html.Div([
         html.Details([
@@ -805,9 +810,9 @@ def page_alerts(user_prof: dict):
         html.Details([
             html.Summary("Prioritized alert inbox"),
             html.Div([
-                planning.field("Status", dd("alert-filter-status", ["ALL","open","acknowledged","snoozed","resolved"], selection.get("status","ALL"), 145)),
+                planning.field("Status", dd("alert-filter-status", ["ALL","open","acknowledged","snoozed","resolved"], selection.get("status","ALL" if first_val else "open"), 145)),
                 planning.field("Severity", dd("alert-filter-level", ["ALL","critical","high","medium","low"], selection.get("level","ALL"), 130)),
-                planning.field("Entity type", dd("alert-filter-kind", [{"value": k, "label": label} for k, label in (("ALL", "Live inbox"), ("component", "Component"), ("supplier", "Supplier"), ("order", "Order · shadow"))], selection.get("entity_type","ALL"), 145)),
+                planning.field("Entity type", dd("alert-filter-kind", [{"value": k, "label": label} for k, label in (("ALL", "All live types"), ("component", "Component"), ("supplier", "Supplier"), ("order", "Order · shadow"))], selection.get("entity_type","ALL"), 145)),
                 planning.field("Warehouse ID", dcc.Input(id="alert-filter-warehouse", value=selection.get("warehouse_id",""), debounce=True, placeholder="All warehouses")),
                 planning.field("Entity ID", dcc.Input(id="alert-filter-entity", value=selection.get("entity_id",""), debounce=True, placeholder="All entities")),
                 planning.field("Page", dcc.Input(id="alert-server-page", type="number", min=1, step=1, debounce=True,
@@ -826,6 +831,7 @@ def page_alerts(user_prof: dict):
         html.Div(id="claim-message",role="status"),
         dcc.Store(id="alert-sections"),
         html.Div(dcc.Store(id="decision-case-id"), id="alert-detail"),
+        dcc.Store(id="alerts-refresh-trigger", data=0),
         action_console,
         audit_panel,
     ], className="planner-workspace planner-alerts")
@@ -1092,7 +1098,9 @@ def page_health(user_prof: dict, *, refresh_sections=False):
         ),
     ]
     controls = [
-        *([stream.panel(_has_perm(user_prof, "pipeline.manage"))] if os.getenv("STREAMING_ENABLED") == "true" else []),
+        *([modes.panel(api)] if os.getenv("MODE_EPOCH") and user_prof.get("role") == "admin" else []),
+        *([stream.panel(_has_perm(user_prof, "pipeline.manage"))] if os.getenv("STREAMING_ENABLED") == "true"
+          and os.getenv("OPERATING_MODE", "simulation") == "simulation" else []),
         admin_pipe_controls,
         html.Div([
             html.Button("Download Power BI JSON", id="btn-export-powerbi", n_clicks=0, className="sp-btn sp-btn-outline"),
@@ -1296,6 +1304,7 @@ def build_workspace_shell(user_prof: dict, active_page: str) -> html.Div:
         html.Div([html.Span(section), html.I(className="sp-breadcrumb-slash"), html.Strong(page_name)],
                  className="sp-breadcrumb"),
         html.Div([
+            case_updates.bell(),
             html.Div(id="top-banner-container", children=build_topbar_badges()),
             html.Button("Sign out", id="btn-logout", n_clicks=0, className="sp-signout",
                         title=f"Sign out of {full_name} ({role})"),
@@ -1316,6 +1325,10 @@ def build_workspace_shell(user_prof: dict, active_page: str) -> html.Div:
         sidebar,
         html.Div([
             topbar,
+            *([html.Div([dcc.Interval(id="mode-clock", interval=5000),
+                         html.Strong("Checking operating date...", id="mode-status")],
+                        style={"padding": "9px 4%", "background": "#e0f4ed", "color": "#17453d"})]
+              if os.getenv("MODE_EPOCH") else []),
             html.Main([
                 html.Div([dcc.Interval(id="proposal-notice-poll", interval=15000),
                           html.Div(id="proposal-notice", role="status")], className="ops-links")
@@ -1329,6 +1342,7 @@ def build_workspace_shell(user_prof: dict, active_page: str) -> html.Div:
 # ----------------------------------------------------------------------------- App Initialization & Security
 app = Dash(__name__, suppress_callback_exceptions=True, title="SupplyPulse | Enterprise Supply Chain Intelligence")
 proposals.register(app, api, _get_session_user)
+case_updates.register(app,api)
 if continuous_ui():
     live.register(app, api, _refresh_session_user, PAGE_MAP)
     app.callback(Output("sc-sup", "options"), Input("live-render", "data"),
@@ -1357,7 +1371,7 @@ app.server.session_interface = DatabaseSessionInterface()
 server = app.server
 app.server.secret_key = _flask_secret
 app.server.config.update(
-    SESSION_COOKIE_NAME="sp_ui_session",
+    SESSION_COOKIE_NAME="sp_ui_session" + os.getenv("MODE_EPOCH", ""),
     SESSION_COOKIE_HTTPONLY=True,
     SESSION_COOKIE_SAMESITE="Lax",
     SESSION_COOKIE_SECURE=(os.getenv("ENVIRONMENT", "demo").lower() == "production"),
@@ -1366,6 +1380,26 @@ app.server.config.update(
 
 if os.getenv("STREAMING_ENABLED") == "true":
     stream.register(app, api)
+
+if os.getenv("MODE_EPOCH"):
+    from supplypulse.dashboard import modes
+
+    modes.register(app, api)
+
+    @app.server.get("/workspace-revision")
+    def workspace_revision():
+        return {"epoch": os.environ["MODE_EPOCH"]}
+
+    app.index_string = app.index_string.replace("</head>", """
+        <script>
+        const revision = "CURRENT_EPOCH";
+        setInterval(async () => {
+            try {
+                const reply = await fetch("/workspace-revision", {cache:"no-store"});
+                if (reply.ok && (await reply.json()).epoch !== revision) location.replace("/login");
+            } catch {}
+        }, 2500);
+        </script></head>""".replace("CURRENT_EPOCH", os.environ["MODE_EPOCH"]))
 
 
 @app.callback(
@@ -1803,27 +1837,7 @@ def refresh_detail(aid, refresh_count, previous):
     return patch, current
 
 
-def alert_detail(aid, refresh_count=None):
-    if aid is None:
-        return html.Div([dcc.Store(id="decision-case-id"), html.P("Select an alert from the inbox above.")])
-    ev = api(f"/v1/alerts/{aid}/evidence?include_current=true")
-    if failed(ev):
-        return html.Div([dcc.Store(id="decision-case-id"), err(ev)])
-
-    from supplypulse.dashboard.action_panel import action_panel
-    a = ev.get("alert", {})
-    profile = _get_session_user()
-    action_state = api(f"/v1/alerts/{aid}/action")
-    tracking = action_panel(action_state, api(f"/v1/alerts/{aid}/deliveries"), _has_perm(profile, "alerts.acknowledge"))
-    can_approve = (_has_perm(profile, "mitigations.approve") and not action_state.get("proposal_version")
-                   and action_state.get("state") in ("proposed", "approved", "rejected"))
-    lines = html.Ul([html.Li([html.B(str(e.get("event_time", ""))[:10] + " "), str(e.get("description", "")),
-                              html.Small([" · ", html.A("IMF PortWatch · Daily Chokepoints Data", href=e["source"],
-                                                       target="_blank", rel="noopener noreferrer")])
-                              if e.get("signal_type") == "public_route_context" and
-                              str(e.get("source")).startswith("https://services9.arcgis.com/weJ1QsnbMYJlCHdG/")
-                              else html.Small(" · " + str(e.get("source") or "Source unknown"))]) for e in ev.get("events", [])
-                     if e.get("signal_type") != "risk_change" or e.get("description") != ev.get("summary")])
+def decision_history(aid, a):
     records = api(f"/v1/alerts/{aid}/history")
     if failed(records):
         history = err(records)
@@ -1848,14 +1862,44 @@ def alert_detail(aid, refresh_count=None):
             ], className="decision-entry"))
         scope = "Your decisions on this alert" if records["scope"] == "my_decisions" else "Decisions on this alert"
         history = html.Div([html.P(scope), html.Ul(entries) if entries else html.P("No recorded decisions in this view.")])
+    return html.Section([html.H3("Decision history"), history], id="decision-history", className="planner-panel")
+
+
+def alert_detail(aid, refresh_count=None):
+    if aid is None:
+        return html.Div([dcc.Store(id="decision-case-id"), html.P("Select an alert from the inbox above.")])
+    ev = api(f"/v1/alerts/{aid}/evidence?include_current=true")
+    if failed(ev):
+        return html.Div([dcc.Store(id="decision-case-id"), err(ev)])
+
+    from supplypulse.dashboard.action_panel import action_panel
+    a = ev.get("alert", {})
+    profile = _get_session_user()
+    viewer = (profile or {}).get("role") == "viewer"
+    action_state = {} if viewer else api(f"/v1/alerts/{aid}/action")
+    tracking = None if viewer else action_panel(action_state, api(f"/v1/alerts/{aid}/deliveries"),
+                                                _has_perm(profile, "alerts.acknowledge"),
+                                                {"component_id": a["entity_id"], "warehouse_id": a["warehouse_id"]}
+                                                if a.get("entity_type") == "component" and a.get("warehouse_id")
+                                                and _has_perm(profile, "inventory.receive") else None)
+    can_approve = (a.get("status")!="resolved" and _has_perm(profile, "mitigations.approve") and not action_state.get("proposal_version")
+                   and action_state.get("state") in ("proposed", "approved", "rejected"))
+    lines = html.Ul([html.Li([html.B(str(e.get("event_time", ""))[:10] + " "), str(e.get("description", "")),
+                              html.Small([" · ", html.A("IMF PortWatch · Daily Chokepoints Data", href=e["source"],
+                                                       target="_blank", rel="noopener noreferrer")])
+                              if e.get("signal_type") == "public_route_context" and
+                              str(e.get("source")).startswith("https://services9.arcgis.com/weJ1QsnbMYJlCHdG/")
+                              else html.Small(" · " + str(e.get("source") or "Source unknown"))]) for e in ev.get("events", [])
+                     if e.get("signal_type") != "risk_change" or e.get("description") != ev.get("summary")])
     return html.Div([
         dcc.Store(id="decision-case-id", data=a["alert_id"]),
-        alert_header(a, ev.get("summary"), _has_perm(profile, "scenarios.run")),
+        alert_header({**a,"prescriptive_action_options":a.get("issued_options",a.get("prescriptive_action_options",[]))}, ev.get("summary"), _has_perm(profile, "scenarios.run"), show_decisions=not viewer),
+        case_updates.evidence(api,aid),
         *warehouse_work.alert_tools(a, _has_perm(profile, "alerts.acknowledge"), api).children,
-        html.Section([html.H3("Compare actions"), compare_actions(a, can_approve)],
+        html.Section([html.H3("Compare actions"), html.P("Current stock and dated deliveries determine the shortage. Paid options require a valid quote.") if a.get("estimate_id") else None, compare_actions(a, can_approve)],
                      id="action-comparison", className="planner-panel"),
         proposals.panel(a, action_state, profile),
-        html.Section([html.H3("Alert evidence and contributing signals"), html.H4("Dated observations"), lines,
+        html.Section([html.H3("Alert evidence and contributing signals"), html.H4("Dated observations"), html.P("These records explain why the alert opened. Compare actions uses the latest stock and delivery plan."), lines,
                       order_evidence(ev.get("order_observation")),
                       html.Details([html.Summary("Inspect charts and evidence weights"),
                                     html.Div([graph(fig_evidence(ev), 320), graph(fig_drivers(ev), 320)], className="planner-charts")]),
@@ -1871,7 +1915,7 @@ def alert_detail(aid, refresh_count=None):
                       html.Button("Save review", id="planner-review-save", n_clicks=0, className="sp-btn"),
                       html.Div(id="planner-review-result", role="status")], className="planner-panel")
         if _has_perm(profile, "alerts.acknowledge") else None,
-        html.Section([html.H3("Decision history"), history], id="decision-history", className="planner-panel"), tracking,
+        None if viewer else decision_history(aid, a), tracking,
     ])
 
 
@@ -1933,30 +1977,57 @@ def filter_and_refresh_alerts(status_val, level_val, warehouse, entity, kind, pa
         ctx, impact, live = inbox.figures(r)
         age = inbox.evidence_age(original.get("evidence_as_of"), a.get("age_reference"))
         units = ctx.get("units_at_risk")
+        delay = inbox.delay_for(r)
+        basis = "Current" if live else "Historical"
+        label = ("On time" if delay else "Current") if live else "At opening"
+        deadline = ctx.get("action_by") or ("No projected shortage" if units == 0 else "Unrecorded")
+        hint = "Original deadline" if not live else "Current plan"
+        if live and r["entity_type"] == "component":
+            if units == 0:
+                deadline, hint = "Monitor receipts", "No 14-day shortage"
+            if delay.get("next_eta"):
+                hint = f"Next due {delay['next_eta']}"
+        quantity = f"{units:g}" if units is not None else "Unknown"
+        amount = inr(impact) if impact is not None else "Unavailable"
         orders = ctx.get("order_ids") or []
         order_names = ", ".join(orders) or ("None recorded" if ctx else "Unrecorded")
-        order_cell = html.Details([html.Summary(f"{len(orders)} orders"), html.Div(order_names)]) if len(orders) > 3 else order_names
+        order_cell = html.Details([html.Summary(f"{len(orders)} orders"), html.Div(order_names)]) if len(orders) > 3 or len(order_names) > 38 else order_names
         cells.append([
-            planning.link(f"#{r['alert_id']}", "alerts", alert_id=r["alert_id"], **selected, page=page if page > 1 else None),
+            html.Div([planning.link(f"#{r['alert_id']}", "alerts", alert_id=r["alert_id"], **selected, page=page if page > 1 else None),
+                      html.Small(basis, className="inbox-basis " + basis.lower())]),
             html.Div([" · ".join(filter(None, [r["entity_id"], r.get("warehouse_id")])),
-                      html.Small(((r.get("current_level") or "unscored").title() + " · Current") if live
-                                 else r["new_level"].title() + " · At issue")]),
-            ctx.get("action_by") or ("No projected shortage" if units == 0 else "Unrecorded"), order_cell,
-            f"{units:g}" if units is not None else "Unknown", age,
+                      html.Small((r.get("current_level") or "unscored").title() if live else r["new_level"].title())]),
+            html.Div([deadline, html.Small(hint)]), order_cell,
+            html.Div([html.Strong(quantity), html.Small(label),
+                      html.Small(f"{delay['units']:g} if 7 days late", className="delay-value")
+                      if delay.get("units") is not None else None]), age,
             html.Div([r.get("assigned_owner") or "Unassigned", html.Small(r["status"])]),
-            html.Details([html.Summary(inr(impact) if impact is not None else "Unavailable"),
+            html.Div([html.Details([html.Summary(amount),
                           html.P(ctx.get("assumptions")),
                           html.P(f"At issue · Act by {original.get('action_by') or '—'} · "
                                  f"Units at risk {original.get('units_at_risk') if original.get('units_at_risk') is not None else '—'} · "
                                  f"Impact {inr(r['expected_loss']) if r.get('expected_loss') is not None else 'Unavailable'}")
-                          if live else None]),
+                          if live else None]), html.Small(label),
+                      html.Small(f"{inr(delay['expected_loss'])} if 7 days late", className="delay-value")
+                      if delay.get("expected_loss") is not None else None]),
         ])
-    tbl = html.Div([html.P(summary), planning.grid(
+    tbl = html.Div([html.P(summary),
+        html.P("Historical rows show the original deadline, risk and estimated impact when the alert opened. "
+               "Resolved cases keep these figures for reference.")
+        if any(not inbox.figures(r)[2] for r in records) else None,
+        html.P("On time uses scheduled deliveries. The 7-day delay test keeps the same stockout probability. "
+               "Both estimates cover 14 days.")
+        if any(inbox.delay_for(r) for r in records) else None,
+        html.P("Unassigned means nobody has claimed the case. Planners can select it and use Take ownership.")
+        if _has_perm(_get_session_user(), "alerts.acknowledge") and any(
+            not r.get("assigned_owner") and r["status"] == "open" for r in records) else None,
+        planning.grid(
         ["Alert", "Case", "Act by", "Purchase orders", "Units at risk", "Original evidence age", "Owner / status", "Impact (INR)"], cells)])
     if records:
         df["expected_loss"] = [inbox.figures(row)[1] for row in records]
+        df["delay_loss"] = [inbox.delay_for(row).get("expected_loss") for row in records]
     grouped_df = _group_alerts_by_supplier(df, a.get("age_reference"))
-    grouped_tbl = table(grouped_df, ["supplier_id","open_alerts","total_alerts","high_or_critical","oldest_alert","max_age_days","largest_case_inr"],20)
+    grouped_tbl = table(grouped_df, ["supplier_id","open_alerts","total_alerts","high_or_critical","oldest_alert","max_age_days","largest_case_inr","largest_7d_delay_inr"],20)
     prof = _get_session_user()
     if _has_perm(prof, "audit.read"):
         aud = api("/v1/audit?limit=25")
@@ -2022,17 +2093,20 @@ def prompt_action_confirm(a, sn, r, ap, rj, ba, aid, bulk_ids, bulk_options, sel
     label = {"btn-ack": "acknowledge", "btn-snooze": "snooze (7d)", "btn-res": "resolve", "btn-appr": "approve", "btn-rej": "reject"}[which]
     action_type = None
     assumptions = ""
+    estimate_id=None
     if which in ("btn-appr", "btn-rej"):
         action_type = next((value for key, value in zip(selected_ids, selected_values) if key["alert"] == aid), None)
         if not action_type:
             return False, "", None, err({"_error": "Select a costed action in the comparison before recording a decision."})
+        if "|" in action_type:
+            action_type,estimate_id=action_type.split("|",1)
         label += f" {action_type.replace('_', ' ')} for"
         assumptions = (" Continue monitoring stock and receipts." if action_type == "accept_risk" else
                        " Verify the selected quantity, arrival, capacity and cost before execution.")
     return (
         True,
         f"{prof.get('full_name') or prof.get('user')} ({prof.get('role', '').upper()}): Confirm {label} Alert #{aid}?{assumptions} Logged to audit trail.",
-        {"which": which, "aid": aid, "action_type": action_type},
+        {"which": which, "aid": aid, "action_type": action_type, "estimate_id":estimate_id},
         "",
     )
 
@@ -2065,6 +2139,8 @@ def execute_human_action(n, pend, note, refresh_cnt):
     path = path_map.get(which, "acknowledge")
     if path == "approve-action":
         body["action_type"] = pend.get("action_type")
+        if pend.get("estimate_id"):
+            body["estimate_id"]=pend["estimate_id"]
         body["decision"] = "approve" if which == "btn-appr" else "reject"
     elif path == "snooze":
         body["snooze_days"] = 7
@@ -2196,6 +2272,12 @@ def export_alerts_csv(current, all_matching, loaded):
     if not rows:
         return no_update, "No matching rows to export."
     frame = pd.DataFrame(rows)
+    frame["displayed_impact_inr"] = [inbox.figures(row)[1] for row in rows]
+    frame["displayed_units_at_risk"] = [inbox.figures(row)[0].get("units_at_risk") for row in rows]
+    frame["figure_basis"] = ["Current" if inbox.figures(row)[2] else "Historical at opening" for row in rows]
+    delays = [inbox.delay_for(row) for row in rows]
+    frame["delay_7d_impact_inr"] = [d.get("expected_loss") for d in delays]
+    frame["delay_7d_shortage_units"] = [d.get("units") for d in delays]
     stamp = stamp or "undated"
     return dcc.send_data_frame(frame.to_csv, filename=f"supplypulse_alerts_{stamp}.csv", index=False), f"Exported {len(rows)} alerts."
 

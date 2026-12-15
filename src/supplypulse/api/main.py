@@ -455,6 +455,7 @@ class HumanAction(BaseModel):
 
 
 class ApproveAction(HumanAction):
+    estimate_id: str | None = None
     decision: Literal["approve", "reject"]
     action_type: str | None = None
 
@@ -1637,6 +1638,9 @@ def evidence(alert_id: int, auth_user: UserContext = Depends(require_permission(
     except Exception:
         pass
 
+    if include_current and a.get("status")!="resolved":
+        from supplypulse.risk.repricing import priced_alert
+        a=priced_alert(dict(a,issued_options=a.get("prescriptive_action_options") or []))
     return {
         "alert": a,
         "summary": summ.description.iloc[0] if len(summ) else None,
@@ -1667,9 +1671,19 @@ def _change_status(alert_id: int, body: HumanAction, status: str, action: str, a
             cur.execute(
                 "UPDATE serving.alerts SET status=%s, "
                 "resolved_at = CASE WHEN %s='resolved' THEN now() ELSE resolved_at END "
-                "WHERE alert_id=%s", (status, status, alert_id)
+                "WHERE alert_id=%s AND status<>'resolved'", (status, status, alert_id)
             )
+            if cur.rowcount==0:
+                raise HTTPException(409,"This case has already closed.")
             _audit(cur, audit_user, action, alert_id, {"note": body.note, "new_status": status, "role": auth_user.role, "submitted_name": body.user})
+            if status=="resolved":
+                cur.execute("SELECT to_regclass('serving.case_updates')")
+                if cur.fetchone()[0]:
+                    cur.execute("""INSERT INTO serving.case_updates(alert_id,day,kind,message,recipients)
+                        SELECT a.alert_id,(SELECT max(date) FROM dwh.fact_inventory_daily),'resolved',
+                        'Closed by a user. Review any pending action before proceeding.',
+                        array_remove(ARRAY[a.assigned_owner] || ARRAY(SELECT submitted_by FROM serving.mitigation_proposals
+                            WHERE alert_id=a.alert_id),NULL) FROM serving.alerts a WHERE a.alert_id=%s""",(alert_id,))
         conn.commit()
     finally:
         conn.close()
@@ -1723,11 +1737,13 @@ def snooze(alert_id: int, body: SnoozeAction, auth_user: UserContext = Depends(r
         with conn.cursor() as cur:
             cur.execute(
                 "UPDATE serving.alerts SET status='snoozed', snoozed_until = now() + make_interval(days => %s) "
-                "WHERE alert_id=%s RETURNING snoozed_until",
+                "WHERE alert_id=%s AND status<>'resolved' RETURNING snoozed_until",
                 (int(body.snooze_days), alert_id),
             )
             row = cur.fetchone()
-            snoozed_until_val = str(row[0]) if row else None
+            if not row:
+                raise HTTPException(409,"This case has already closed.")
+            snoozed_until_val = str(row[0])
             _audit(cur, audit_user, "snooze", alert_id, {"snooze_days": body.snooze_days, "snoozed_until": snoozed_until_val, "note": body.note, "role": auth_user.role})
         conn.commit()
     finally:
@@ -1747,7 +1763,8 @@ def approve_action(alert_id: int, body: ApproveAction, auth_user: UserContext = 
     """Approve or reject prescriptive mitigation. Requires permission 'mitigations.approve'."""
     if not body.confirm:
         raise HTTPException(400, "confirm must be true: operator confirmation is required")
-    a = _get_alert_or_404(alert_id)
+    from supplypulse.risk.repricing import priced_alert
+    a = priced_alert(_get_alert_or_404(alert_id))
     options = a.get("prescriptive_action_options") or []
     costed = [o for o in options if o.get("estimated_cost") is not None and o.get("feasibility") != "unavailable"]
     if body.action_type is None:
@@ -1762,6 +1779,10 @@ def approve_action(alert_id: int, body: ApproveAction, auth_user: UserContext = 
     conn = get_connection()
     try:
         with conn.cursor() as cur:
+            if body.decision=="approve" and a.get("estimate_id"):
+                from supplypulse.api.proposals import lock_alert
+                if lock_alert(cur,alert_id)=="resolved" or priced_alert(a)["estimate_id"]!=body.estimate_id or body.estimate_id!=a["estimate_id"]:
+                    raise HTTPException(409,"Case closed or estimates changed. Review current costs before approval.")
             cur.execute("""INSERT INTO serving.mitigation_actions(alert_id,state) VALUES (%s,%s)
                 ON CONFLICT(alert_id) DO UPDATE SET state=EXCLUDED.state,updated_at=now()
                 WHERE serving.mitigation_actions.proposal_version=0
@@ -2260,6 +2281,11 @@ async def lifespan(app: FastAPI):
             log.debug("Deferred auth table setup (%s)", exc)
     if s.environment != "production":
         _ensure_alert_snooze_schema()
+        from supplypulse.streaming.erp import active
+        if active():
+            from supplypulse.risk.case_updates import setup
+            with ENG.begin() as c:
+                setup(c)
     yield
 
 
@@ -2289,6 +2315,9 @@ app.add_middleware(
 async def audit_timing(request, call_next):
     import os
     import uuid
+    revision = request.headers.get("X-Workspace-Epoch")
+    if revision and os.getenv("MODE_EPOCH") and revision != os.environ["MODE_EPOCH"]:
+        return JSONResponse({"detail": "Workspace is switching"}, status_code=409)
     trace_id = uuid.uuid4().hex
     if (request.method not in ("GET", "HEAD", "OPTIONS") and request.cookies.get("sp_session")
             and not request.headers.get("Authorization") and not request.headers.get("X-API-Token")):

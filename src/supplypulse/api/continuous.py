@@ -31,6 +31,38 @@ def router(engine, require):
         if not active():
             raise HTTPException(409, "Enable the continuous factory workspace first.")
 
+    @api.get("/operations-status")
+    def operations_status(user=Depends(require("dashboard.read"))):
+        guard()
+        with engine.connect().execution_options(isolation_level="REPEATABLE READ") as c:
+            data = dict(c.execute(text("""
+                SELECT count(*) total,count(r.score) scored,max(i.date) AS inventory_date,
+                    (SELECT to_char(max(scored_at) AT TIME ZONE 'Asia/Kolkata','DD Mon HH24:MI')
+                     FROM serving.scoring_runs) last_ist
+                FROM dwh.fact_inventory_daily i LEFT JOIN serving.risk_scores_stockpoint r
+                ON (r.component_id,r.warehouse_id,r.as_of_date)=(i.component_id,i.warehouse_id,i.date)
+                WHERE i.date=(SELECT max(date) FROM dwh.fact_inventory_daily)
+            """)).mappings().one())
+            if c.scalar(text("SELECT to_regclass('serving.business_control')")):
+                from supplypulse.streaming.business import Settings, activity
+
+                control = c.execute(text("""SELECT config, heartbeat>now()-interval '90 seconds' connected
+                        FROM serving.business_control WHERE id=1""")).first()
+                if control:
+                    data["activity"] = activity(c, Settings(**control.config)) if control.connected else "Worker offline"
+            if c.scalar(text("SELECT to_regclass('serving.schedule_runs')")):
+                data["jobs"] = dict(c.execute(text("""
+                    SELECT count(*) total,
+                        count(*) FILTER (WHERE result LIKE 'Failed%' OR result='Interrupted') failed,
+                        count(*) FILTER (WHERE result='Running') running FROM serving.schedule_runs
+                """)).mappings().one())
+            if c.scalar(text("SELECT to_regclass('serving.live_sources')")):
+                data["errors"] = dict(c.execute(text("""
+                    SELECT name, CASE WHEN lower(reason) LIKE '%access token%' THEN 'Token required'
+                        ELSE 'Refresh failed' END FROM serving.live_sources WHERE status='error'
+                """)).all())
+            return data
+
     @api.get("/status")
     def status(user=Depends(require("dashboard.read"))):
         guard()
