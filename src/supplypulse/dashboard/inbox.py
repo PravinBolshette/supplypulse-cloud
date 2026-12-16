@@ -11,7 +11,7 @@ def filters(status=None, level=None, warehouse=None, entity=None, kind=None):
     return {
         key: str(value).strip()
         for key, value in (
-            ("status", status),
+            ("mine", "true") if status == "My cases" else ("status", status),
             ("level", level),
             ("warehouse_id", warehouse),
             ("entity_id", entity),

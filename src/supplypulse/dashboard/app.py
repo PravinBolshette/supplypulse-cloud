@@ -51,6 +51,7 @@ from supplypulse.dashboard.public_pages import (
 )
 from supplypulse.dashboard.sessions import DatabaseSessionInterface
 from supplypulse.formatting import JARGON_MAP, fmt_date, inr, inr_short
+from supplypulse.ownership import planner_access
 
 API = os.getenv("API_BASE_URL", "http://localhost:8000").rstrip("/")
 LEVEL_COLOR = {"low": "#2e9e5b", "medium": "#e0a21a", "high": "#e0602a", "critical": "#b3202a"}
@@ -499,7 +500,9 @@ def overview_inputs(warehouse, *, polling=False):
         sm = dict(engine="Automatic portfolio briefing", as_of_date=o.get("as_of_date"),
                   summary="Waiting for the current day's sales and risk calculations to finish.")
     quality = api("/v1/dq/status")
-    return dict(o=o, top_alerts=alerts, sm=sm, s=portfolio_rows("suppliers"),
+    activity = (api(planning.url("/v1/streaming/business/activity", warehouse_id=warehouse))
+                if continuous_ui() and os.getenv("OPERATING_MODE") in ("real", "simulation") else None)
+    return dict(o=o, activity=activity, top_alerts=alerts, sm=sm, s=portfolio_rows("suppliers"),
                 dq={k: quality.get(k) for k in ("checks", "freshness", "demo_scope", "_error") if k in quality},
                 ports=api("/v1/ports/status"))
 
@@ -531,7 +534,7 @@ def page_overview(user_prof: dict):
     ], className="ov-dashboard")
 
 
-def overview_sections(user_prof, warehouse, o, top_alerts, sm, s, dq, ports, clicks=0):
+def overview_sections(user_prof, warehouse, o, top_alerts, sm, s, dq, ports, clicks=0, activity=None):
     from supplypulse.dashboard.overview import metric, priority_queue, queue_snapshot
 
     session_data = session if has_request_context() and _get_session_token() else None
@@ -620,7 +623,9 @@ def overview_sections(user_prof, warehouse, o, top_alerts, sm, s, dq, ports, cli
         cards,
     ]
     scope = dict(warehouse_id=warehouse, as_of=str(o["as_of_date"])[:10] if o.get("as_of_date") else None)
+    from supplypulse.dashboard.overview import activity_feed
     secondary = [
+        *([activity_feed(activity)] if activity is not None else []),
         html.Details([html.Summary("Portfolio supplier scores and logistics map · all warehouses"),
                       html.Div([graph(fig_suppliers_bar(df_sup), 360) if not df_sup.empty else
                                 html.P("Supplier scores unavailable for this view."),
@@ -790,7 +795,7 @@ def page_alerts(user_prof: dict):
         dcc.ConfirmDialog(id="op-confirm", message=""),
         html.Div(id="op-result", role="status", style={"marginTop": 8, "fontWeight": 600}),
         dcc.Store(id="op-pending"),
-    ], className="planner-panel", id="record-decision") if can_ack or can_appr or can_res else (
+    ], className="planner-panel", id="record-decision", hidden=user_prof.get("role") == "planner") if can_ack or can_appr or can_res else (
         # The inbox callback also supplies the bulk checklist options.
         html.Div(dcc.Checklist(id="bulk-ack-ids", options=[], value=[]), hidden=True)
     )
@@ -810,7 +815,7 @@ def page_alerts(user_prof: dict):
         html.Details([
             html.Summary("Prioritized alert inbox"),
             html.Div([
-                planning.field("Status", dd("alert-filter-status", ["ALL","open","acknowledged","snoozed","resolved"], selection.get("status","ALL" if first_val else "open"), 145)),
+                planning.field("Status", dd("alert-filter-status", (["My cases"] if user_prof.get("role") == "planner" else []) + ["ALL","open","acknowledged","snoozed","resolved"], selection.get("status","ALL" if first_val else "open"), 145)),
                 planning.field("Severity", dd("alert-filter-level", ["ALL","critical","high","medium","low"], selection.get("level","ALL"), 130)),
                 planning.field("Entity type", dd("alert-filter-kind", [{"value": k, "label": label} for k, label in (("ALL", "All live types"), ("component", "Component"), ("supplier", "Supplier"), ("order", "Order · shadow"))], selection.get("entity_type","ALL"), 145)),
                 planning.field("Warehouse ID", dcc.Input(id="alert-filter-warehouse", value=selection.get("warehouse_id",""), debounce=True, placeholder="All warehouses")),
@@ -1817,13 +1822,21 @@ def save_planner_review(clicks, alert_id, selected_id, outcome, note, refresh):
               Input("alert-pick", "value"), Input("alerts-refresh-trigger", "data"), State("alert-sections", "data"))
 def refresh_detail(aid, refresh_count, previous):
     view = alert_detail(aid, refresh_count)
+    profile = _get_session_user() or {}
+    editable = getattr(view, "data-editable", False)
+    if profile.get("role") == "planner":
+        set_props("record-decision", {"hidden": not editable})
+        if not editable or not previous or previous.get("alert") != aid:
+            set_props("op-note", {"value": ""})
+            set_props("bulk-ack-ids", {"value": []})
+            set_props("op-pending", {"data": None})
     if not aid or not continuous_ui() or getattr(view["decision-case-id"], "data", None) != aid:
         return view, None
     # Compare server-rendered defaults only. Drafts stay in the mounted controls
     # and never get copied to a different case, proposal revision or workflow state.
     stamps = [hashlib.sha256(json.dumps(part, cls=PlotlyJSONEncoder).encode()).hexdigest()
               for part in view.children]
-    current = dict(alert=aid, sections=stamps, editable=_has_perm(_get_session_user(), "alerts.acknowledge"))
+    current = dict(alert=aid, sections=stamps, editable=editable)
     if not previous or previous.get("alert") != aid or len(previous.get("sections", [])) != len(stamps):
         return view, current
     patch = Patch()
@@ -1876,12 +1889,14 @@ def alert_detail(aid, refresh_count=None):
     a = ev.get("alert", {})
     profile = _get_session_user()
     viewer = (profile or {}).get("role") == "viewer"
+    editable = _has_perm(profile, "alerts.acknowledge") and planner_access(
+        profile.get("role"), profile.get("user"), a.get("assigned_owner"))
     action_state = {} if viewer else api(f"/v1/alerts/{aid}/action")
     tracking = None if viewer else action_panel(action_state, api(f"/v1/alerts/{aid}/deliveries"),
-                                                _has_perm(profile, "alerts.acknowledge"),
+                                                editable,
                                                 {"component_id": a["entity_id"], "warehouse_id": a["warehouse_id"]}
                                                 if a.get("entity_type") == "component" and a.get("warehouse_id")
-                                                and _has_perm(profile, "inventory.receive") else None)
+                                                and editable and _has_perm(profile, "inventory.receive") else None)
     can_approve = (a.get("status")!="resolved" and _has_perm(profile, "mitigations.approve") and not action_state.get("proposal_version")
                    and action_state.get("state") in ("proposed", "approved", "rejected"))
     lines = html.Ul([html.Li([html.B(str(e.get("event_time", ""))[:10] + " "), str(e.get("description", "")),
@@ -1893,9 +1908,11 @@ def alert_detail(aid, refresh_count=None):
                      if e.get("signal_type") != "risk_change" or e.get("description") != ev.get("summary")])
     return html.Div([
         dcc.Store(id="decision-case-id", data=a["alert_id"]),
-        alert_header({**a,"prescriptive_action_options":a.get("issued_options",a.get("prescriptive_action_options",[]))}, ev.get("summary"), _has_perm(profile, "scenarios.run"), show_decisions=not viewer),
+        alert_header({**a,"prescriptive_action_options":a.get("issued_options",a.get("prescriptive_action_options",[]))}, ev.get("summary"), _has_perm(profile, "scenarios.run"), show_decisions=editable),
+        html.P("Urgent alert at opening. Critical risk and at most one day of stock triggered an early warning.",
+               className="ov-notice") if (a.get("planning_context") or {}).get("emergency_cover") else None,
         case_updates.evidence(api,aid),
-        *warehouse_work.alert_tools(a, _has_perm(profile, "alerts.acknowledge"), api).children,
+        *warehouse_work.alert_tools(a, editable, api, (profile or {}).get("role")).children,
         html.Section([html.H3("Compare actions"), html.P("Current stock and dated deliveries determine the shortage. Paid options require a valid quote.") if a.get("estimate_id") else None, compare_actions(a, can_approve)],
                      id="action-comparison", className="planner-panel"),
         proposals.panel(a, action_state, profile),
@@ -1914,9 +1931,9 @@ def alert_detail(aid, refresh_count=None):
                                                                          className="sp-input")),
                       html.Button("Save review", id="planner-review-save", n_clicks=0, className="sp-btn"),
                       html.Div(id="planner-review-result", role="status")], className="planner-panel")
-        if _has_perm(profile, "alerts.acknowledge") else None,
+        if editable else None,
         None if viewer else decision_history(aid, a), tracking,
-    ])
+    ], **{"data-editable": editable})
 
 
 app.clientside_callback(
@@ -1961,7 +1978,9 @@ def filter_and_refresh_alerts(status_val, level_val, warehouse, entity, kind, pa
     df = pd.DataFrame(records)
     opts = [{"label": f"#{r['alert_id']} · {r['entity_id']} · {r.get('display_level', r['new_level'])} · {r['status']}",
              "value": r["alert_id"]} for r in records]
-    open_opts = [opt for opt,r in zip(opts,records) if r["status"] == "open"]
+    profile = _get_session_user() or {}
+    open_opts = [opt for opt,r in zip(opts,records) if r["status"] == "open" and
+                 planner_access(profile.get("role"), profile.get("user"), r.get("assigned_owner"))]
     # A decision can move the selected case outside the current filter or page.
     pinned = picked if trigger == "alerts-refresh-trigger" else deep if not trigger else None
     if pinned and all(o["value"] != pinned for o in opts):

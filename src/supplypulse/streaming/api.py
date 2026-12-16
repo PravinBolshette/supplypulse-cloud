@@ -44,6 +44,10 @@ def router(engine, require):
 
     import os
 
+    if factory_mode():
+        from supplypulse.streaming import business
+        business.register_activity(routes, engine, require)
+
     if os.getenv("MODE_EPOCH"):
         from supplypulse.streaming import business, workspaces
         from supplypulse.streaming.calendar_day import today

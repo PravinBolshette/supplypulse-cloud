@@ -376,6 +376,8 @@ def issue_detected_alerts(eng, comp_alerts, sup_alerts, sup, *, connection=None)
         inventory_batch = inventory_batches.get((day, cid, s.warehouse_id))
         if pd.notna(inventory_batch):
             context["source_batches"] = sorted({*context["source_batches"], str(inventory_batch)})
+        if "emergency_cover" in str(s.signals).split(","):
+            context["emergency_cover"] = True
         context["gap_days_before_streak"] = int(s.get("gap_days_before_streak", 0))
         action, loss, options = _component_economics(eng, s, ucost, crit, backup, schedule)
         allal.append(("component", s.component_id, s, action, loss, options, context, eb.component_evidence(s, schedule)))

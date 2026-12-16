@@ -81,3 +81,45 @@ def test_polls_do_not_force_late_delivery():
     assert b.shipment_choice(c, DAY, b.Settings(disruption=100), Random(1), 1439)["kind"] == "delay"
     row["promised_arrival"] = DAY
     assert b.shipment_choice(c, DAY, cfg, Random(2), 1439)["kind"] == "receipt"
+
+
+def test_batched_events_respect_scope_limits_and_do_not_repeat(monkeypatch):
+    monkeypatch.setattr(b, "shipment_choice", lambda *args: None)
+    monkeypatch.setattr(b, "sales_room", lambda c, d, w, m: ([(str(i), w, 3) for i in range(6)], 18))
+    for intensity, n in (("light", 1), ("normal", 3), ("busy", 5)):
+        commands = list(b.batch(MagicMock(), DAY, b.Settings(warehouse="W03", intensity=intensity), Random(2)))
+        assert len(commands) == len({p["component_id"] for p in commands}) == n
+        assert all(p["warehouse_id"] == "W03" and 0 < p["units"] <= 3 for p in commands)
+        assert all(p["rush"] == (intensity != "light") for p in commands)
+
+
+def test_urgent_cover_only_shortens_current_component_streak():
+    import pandas as pd
+
+    from supplypulse.risk.alerts import AlertParams, detect_alerts
+
+    p = AlertParams(65, 50, 2, 5, 2)
+    base = dict(component_id="CX", warehouse_id="W01", as_of_date=pd.Timestamp(DAY), score=78, level="critical",
+                n_signals=2, signals="inventory,ml", criticality="A", on_hand=1, avg_daily_usage=5, cover_days=.2)
+    df = pd.DataFrame([base, dict(base, warehouse_id="W02", n_signals=1),
+                       dict(base, warehouse_id="W03", cover_days=2, on_hand=10),
+                       dict(base, warehouse_id="W04", level="high", score=71)])
+    assert detect_alerts(df, p).empty
+    assert detect_alerts(df, p, emergency_day=DAY + timedelta(days=1)).empty
+    urgent = detect_alerts(df, p, emergency_day=DAY)
+    assert urgent.warehouse_id.tolist() == ["W01"]
+    assert urgent.signals.iloc[0].endswith("emergency_cover")
+    tomorrow = df.assign(as_of_date=pd.Timestamp(DAY + timedelta(days=1)))
+    replay = detect_alerts(pd.concat([df, tomorrow]), p, emergency_day=DAY)
+    assert sorted(replay.warehouse_id) == ["W01", "W03", "W04"]
+
+
+def test_activity_shows_before_and_after_and_links_to_inventory():
+    from supplypulse.dashboard.overview import activity_feed
+
+    item = dict(touched="2026-12-16T04:00:00+00:00", kind="receipt", component_id="CX", warehouse_id="W05",
+                changes={"before": [93, 67.17], "after": [174, 30.49]})
+    view = str(activity_feed({"events": [item]}))
+    assert "93 → 174" in view and "67.2 → 30.5" in view
+    assert "warehouse_id=W05" in view and "component_id=CX" in view
+    assert "unavailable" in str(activity_feed({"_error": "offline"}))

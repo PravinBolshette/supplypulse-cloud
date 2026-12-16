@@ -7,6 +7,7 @@ from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field
 
 from supplypulse.db import get_connection
+from supplypulse.ownership import lock_cases
 from supplypulse.risk.repricing import priced_alert
 from supplypulse.streaming.erp import active
 
@@ -47,7 +48,7 @@ def build_router(permission, get_alert, audit):
     def inbox(user=Depends(permission("alerts.acknowledge"))):
         # Derive notifications from committed revisions so retries cannot duplicate them.
         manager = user.role in ("manager", "admin")
-        where = "p.decision IS NULL" if manager else "p.submitted_by=%s"
+        where = "p.decision IS NULL" if manager else "(p.submitted_by=%s OR a.assigned_owner=%s)"
         with closing(get_connection()) as conn, conn.cursor() as cur:
             cur.execute("""SELECT p.alert_id,p.revision,p.submitted_at,p.submitted_by,p.decision,
                         p.decision_note,p.decided_at,p.decided_by,p.option_snapshot->>'title' AS title,
@@ -56,7 +57,7 @@ def build_router(permission, get_alert, audit):
                         JOIN serving.mitigation_actions m USING(alert_id)
                         WHERE p.revision=m.proposal_version AND """ + where +
                         " ORDER BY coalesce(p.decided_at,p.submitted_at) DESC,p.alert_id",
-                        () if manager else (user.user,))
+                        () if manager else (user.user, user.user))
             items=rows(cur)
             if items and active():
                 cur.execute("""SELECT alert_id,item FROM serving.case_watch WHERE alert_id=ANY(%s)
@@ -76,6 +77,7 @@ def build_router(permission, get_alert, audit):
         with closing(get_connection()) as conn, conn, conn.cursor() as cur:
             if lock_alert(cur, aid) == "resolved":
                 raise HTTPException(409, "This alert has been resolved")
+            lock_cases(cur, user, [aid])
             case=priced_alert(get_alert(aid))
             if case.get("estimate_id") and body.estimate_id!=case["estimate_id"]:
                 raise HTTPException(409,"The current estimate changed. Refresh the case and check cost and benefit.")
@@ -95,8 +97,8 @@ def build_router(permission, get_alert, audit):
             if version:
                 cur.execute("""SELECT submitted_by FROM serving.mitigation_proposals
                             WHERE alert_id=%s AND revision=%s AND decision='rejected'""", (aid, version))
-                if cur.fetchone() != (user.user,):
-                    raise HTTPException(409, "Only the original planner can revise a rejected proposal")
+                if cur.fetchone() is None:
+                    raise HTTPException(409, "Only rejected proposals can be revised")
             revision = version + 1
             cur.execute("""INSERT INTO serving.mitigation_proposals
                         (alert_id,revision,submitted_by,option_snapshot,rationale)

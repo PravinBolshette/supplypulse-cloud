@@ -48,6 +48,7 @@ from supplypulse.auth import (
 )
 from supplypulse.config import allow_demo_auth, get_settings, validate_security
 from supplypulse.db import get_connection, get_engine
+from supplypulse.ownership import lock_cases
 from supplypulse.risk.prescriptive import PrescriptiveAction, canonical_alert
 from supplypulse.streaming import api as stream_api
 from supplypulse.users_db import (
@@ -1520,6 +1521,7 @@ def alerts(
     response: Response,
     current_as_of: date | None = None,
     include_current: bool = False,
+    mine: bool = False,
     status: str | None = None,
     level: str | None = None,
     entity_type: str | None = None,
@@ -1544,6 +1546,9 @@ def alerts(
                       AND (CAST(:ei AS text) IS NULL OR entity_id=:ei)
                       AND (CAST(:wh AS text) IS NULL OR warehouse_id=:wh)"""
     filters = dict(st=status, lv=level, et=entity_type, ei=entity_id, wh=warehouse_id, risk_day=snapshot)
+    if mine:
+        scope += " AND a.assigned_owner=:mine"
+        filters["mine"] = auth_user.user
     total_df = q("SELECT count(*) as cnt " + scope, **filters)
     total_count = int(total_df.cnt[0]) if not total_df.empty else 0
 
@@ -1668,6 +1673,7 @@ def _change_status(alert_id: int, body: HumanAction, status: str, action: str, a
     conn = get_connection()
     try:
         with conn.cursor() as cur:
+            lock_cases(cur, auth_user, [alert_id])
             cur.execute(
                 "UPDATE serving.alerts SET status=%s, "
                 "resolved_at = CASE WHEN %s='resolved' THEN now() ELSE resolved_at END "
@@ -1702,6 +1708,7 @@ def bulk_acknowledge(body: BulkAcknowledgeAction, auth_user: UserContext = Depen
     updated_ids: list[int] = []
     try:
         with conn.cursor() as cur:
+            lock_cases(cur, auth_user, unique_ids)
             cur.execute(
                 "UPDATE serving.alerts SET status='acknowledged' "
                 "WHERE alert_id = ANY(%s) AND status='open' RETURNING alert_id",
@@ -1735,6 +1742,7 @@ def snooze(alert_id: int, body: SnoozeAction, auth_user: UserContext = Depends(r
     snoozed_until_val = None
     try:
         with conn.cursor() as cur:
+            lock_cases(cur, auth_user, [alert_id])
             cur.execute(
                 "UPDATE serving.alerts SET status='snoozed', snoozed_until = now() + make_interval(days => %s) "
                 "WHERE alert_id=%s AND status<>'resolved' RETURNING snoozed_until",

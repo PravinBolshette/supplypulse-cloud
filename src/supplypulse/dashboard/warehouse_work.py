@@ -18,7 +18,7 @@ def stockpoint_rows(response):
         rows.append([item["component_name"] or item["component_id"], item["component_id"], item["warehouse_id"],
                      planning.fmt(item["score"], precision=1), item["level"], alert])
     return html.Section([html.H3("High and critical stockpoints"),
-                         html.P(f"An alert opens when its raise rule is met. The configured score threshold is {response['threshold']:g} and persistence rules also apply."),
+                         html.P(f"An alert opens when its raise rule is met. The configured score threshold is {response['threshold']:g} and persistence rules also apply. In the running factory, critical risk with at most one day of stock and multiple signals can trigger an earlier warning."),
                          planning.grid(["Component", "Component ID", "Warehouse", "Score", "Risk", "Related alert"], rows)],
                         className="planner-panel")
 
@@ -41,11 +41,11 @@ def promise_summary(data):
         if cov else (html.P("Stock coverage is unavailable for these observations.") if rows else None)])
 
 
-def alert_tools(alert, can_edit, api):
+def alert_tools(alert, can_edit, api, role=None):
     aid = alert["alert_id"]
     unassigned = alert.get("assigned_owner") in (None, "", "planner_unassigned")
     claim = html.Button("Take ownership", id="claim-alert", n_clicks=0, className="sp-btn") if (
-        can_edit and unassigned and alert.get("status") != "resolved") else None
+        role == "planner" and unassigned and alert.get("status") != "resolved") else None
     panel = None
     if alert.get("entity_type") == "component":
         panel = html.Details([html.Summary("Supplier delivery commitments"),
@@ -59,7 +59,22 @@ def alert_tools(alert, can_edit, api):
             html.Button("Refresh receipts",id="promise-refresh",n_clicks=0,className="sp-btn sp-btn-outline"),
             html.Div(promise_summary(api(f"/v1/alerts/{aid}/promises")),id="promise-results")
         ],id="commitment-editor",className="planner-panel")
-    return html.Div([claim,panel])
+    assignment = None
+    if role in ("manager", "admin") and alert.get("status") != "resolved":
+        result = api("/v1/case-planners")
+        options = [{"label": f"{p['full_name']} ({p['username']})", "value": p["username"]}
+                   for p in result.get("planners", []) if p["username"] != alert.get("assigned_owner")]
+        assignment = html.Section([
+            html.H3("Assign a planner" if unassigned else "Reassign case"),
+            dcc.Store(id="assignment-original", data={"id": aid, "owner": alert.get("assigned_owner")}),
+            dcc.Dropdown(id="case-planner", options=options, placeholder="Select an active planner"),
+            html.Button("Assign planner", id="assign-planner", n_clicks=0, className="sp-btn") if options else
+            html.P(result.get("_error") or "No other active planners available."),
+        ], className="planner-panel", key=str((aid, alert.get("assigned_owner"))))
+    elif role == "planner" and not can_edit:
+        assignment = html.P("Take ownership to review or act on this case." if claim else
+                            "Read only. Only the assigned planner can edit this case.")
+    return html.Div([claim, assignment, panel])
 
 
 def import_page(user):
@@ -106,6 +121,20 @@ def register(app,api):
         if "_error" in data:
             return data["_error"],no_update
         return f"Alert #{aid} assigned to {data['owner']}.",(refresh or 0)+1
+
+    @app.callback(Output("claim-message","children",allow_duplicate=True),
+                  Output("alerts-refresh-trigger","data",allow_duplicate=True),
+                  Input("assign-planner","n_clicks"), State("case-planner","value"),
+                  State("assignment-original","data"), State("alert-pick","value"),
+                  State("alerts-refresh-trigger","data"), prevent_initial_call=True)
+    def assign(clicks, planner, original, selected, refresh):
+        if not clicks or not original or original["id"] != selected:
+            return no_update, no_update
+        if not planner:
+            return "Select a planner first.", no_update
+        result = api(f"/v1/alerts/{selected}/assign", "post",
+                     json={"planner": planner, "expected_owner": original["owner"]})
+        return result.get("_error") or f"Alert #{selected} assigned to {planner}.", (refresh or 0)+1
 
     @app.callback(Output("promise-results","children"),Output("promise-message","children"),
                   Input("promise-refresh","n_clicks"),Input("promise-save","n_clicks"),

@@ -108,7 +108,7 @@ def add_signals(d: pd.DataFrame) -> pd.DataFrame:
 # --------------------------------------------------------------------------- #
 # State machine
 # --------------------------------------------------------------------------- #
-def detect_alerts(d: pd.DataFrame, p: AlertParams, entity: str = "component_id") -> pd.DataFrame:
+def detect_alerts(d: pd.DataFrame, p: AlertParams, entity: str = "component_id", *, emergency_day=None) -> pd.DataFrame:
     """Replay each location independently. A gap breaks pending raise and clear streaks.
 
     An already open episode stays open across missing observations. It clears only
@@ -125,6 +125,12 @@ def detect_alerts(d: pd.DataFrame, p: AlertParams, entity: str = "component_id")
         score = g.score.to_numpy(float)
         nsig = g.n_signals.to_numpy(int)
         level = g.level.to_numpy()
+        urgent = np.zeros(len(g), dtype=bool)
+        if emergency_day is not None and entity == "component_id":
+            urgent = ((g.as_of_date == pd.Timestamp(emergency_day)) & (g.level == "critical")
+                      & (g.score >= p.raise_score) & (g.n_signals >= max(2, p.min_signals))
+                      & (g.avg_daily_usage > 0) & g.cover_days.between(0, 1)
+                      & (g.on_hand <= g.avg_daily_usage)).fillna(False).to_numpy(bool)
         state, above, below, last_closed, open_row = "idle", 0, 0, None, None
         segment_start = 0
         for i in range(len(g)):
@@ -134,13 +140,15 @@ def detect_alerts(d: pd.DataFrame, p: AlertParams, entity: str = "component_id")
             if state == "idle":
                 above = above + 1 if (score[i] >= p.raise_score and nsig[i] >= p.min_signals) else 0
                 cooling = last_closed is not None and (dates[i] - last_closed) / np.timedelta64(1, "D") < p.cooldown_days
-                if above >= p.persistence_days and not cooling:
+                if (above >= p.persistence_days or urgent[i]) and not cooling:
                     j = max(segment_start, i - p.lookback_days)
                     first = i - above + 1
                     open_row = dict(g.iloc[i].to_dict(), prev_level=level[j], prev_score=score[j],
                                     previous_date=dates[j], streak_observed_from=dates[first],
                                     gap_days_before_streak=int(distances[first] - 1),
                                     new_level=level[i], created=dates[i], resolved=pd.NaT)
+                    if urgent[i] and above < p.persistence_days:
+                        open_row["signals"] += ",emergency_cover"
                     out.append(open_row)
                     state, below = "open", 0
             else:

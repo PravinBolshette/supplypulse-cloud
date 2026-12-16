@@ -68,11 +68,13 @@ def test_failed_operation_rolls_back_and_records_error(monkeypatch):
     c.scalar.return_value = {"enabled": True}
     monkeypatch.setattr(business, "day", lambda _: d)
     monkeypatch.setenv("OPERATING_MODE", "real")
+    monkeypatch.setattr(business, "snapshot", lambda *_: [20, 65.0])
     fail = MagicMock(side_effect=ValueError("bad"))
     monkeypatch.setattr(business, "execute", fail)
     business.consume(engine, "id")
     assert c.begin_nested.return_value.__exit__.call_args.args[0] is ValueError
     assert c.execute.call_args.args[1]["s"] == "failed"
+    assert c.execute.call_args.args[1]["changes"] is None
     c.scalar.return_value = {"enabled": True, "warehouse": "W02"}
     business.consume(engine, "id")
     assert c.execute.call_args.args[1]["s"] == "cancelled"

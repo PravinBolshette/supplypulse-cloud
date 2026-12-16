@@ -114,3 +114,29 @@ def queue_snapshot(response, warehouse, owner, session_data):
         snapshots[key] = snapshot
         session_data["overview_queues"] = {"owner": owner, "snapshots": snapshots}
     return snapshot, True
+
+
+
+def activity_feed(data):
+    from supplypulse.dashboard.operations import local
+
+    names = {"sale": "Sale", "rush": "Demand surge", "dispatch": "Dispatched", "reorder": "Purchase order",
+             "receipt": "Delivery", "recovery": "Earlier arrival", "delay": "Delayed shipment"}
+
+    def change(pair, index):
+        return " → ".join(planning.fmt(pair[key][index], precision=index) for key in ("before", "after"))
+
+    rows = []
+    for e in data.get("events", []):
+        part, site = e["component_id"], e["warehouse_id"]
+        rows.append([local(e["touched"]), names.get(e["kind"], e["kind"]),
+                     planning.link(f"{part} · {site}", "inventory", component_id=part, warehouse_id=site),
+                     change(e["changes"], 0), change(e["changes"], 1)])
+    empty = "Activity unavailable. Retrying automatically." if "_error" in data else (
+        "Waiting for a new operation in this warehouse selection.")
+    return html.Section([
+        html.H3("Live factory activity"),
+        html.P("Latest synthetic operations today. Stock and risk show the values before and after each event."),
+        planning.grid(["Time (IST)", "Operation", "Component · warehouse", "Stock (units)", "Risk / 100"], rows)
+        if rows else html.P(empty, role="status"),
+    ], id="factory-activity", className="planner-panel")

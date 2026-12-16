@@ -15,7 +15,10 @@ def test_monitor_only_proposal_keeps_the_original_action():
     option = dict(action_type="accept_risk", title="No costed intervention available",
                   feasibility="baseline", estimated_cost=0, net_savings=0)
     alert = dict(alert_id=1408, prescriptive_action_options=[option, dict(feasibility="unavailable")])
-    view = proposals.panel(alert, {"state": "proposed"}, {"role": "planner"})
+    planner = {"role": "planner", "user": "buyer"}
+    assert proposals.panel(alert, {"state": "proposed"}, planner) is None
+    alert["assigned_owner"] = "buyer"
+    view = proposals.panel(alert, {"state": "proposed"}, planner)
     assert view["proposal-choice"].options == [
         {"label": "Monitor stock and verify receipts · ₹0", "value": "accept_risk"}]
     assert option["title"] == "No costed intervention available"

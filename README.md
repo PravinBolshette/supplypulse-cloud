@@ -20,6 +20,12 @@ Imagine a warehouse with **16 valves left**. It uses **10 a day**, and a deliver
 
 **[Run the simulated factory](KAFKA_SETUP.md#simulated-factory)** to move beyond the fixed 31 October 2026 snapshot. Each message advances all warehouses by one day. Demand consumes stock, low inventory triggers purchase orders, and shipments arrive on time or late. Watch the date, risk scores, alerts and exposure change on Overview. Open Data Health to see each day's stock movements. This mode uses synthetic records in a separate database. It does not connect to a company's live systems.
 
+**Live factory activity** on Overview shows the last eight completed operations with recorded stock and risk changes for the operating day and warehouse selection. Click a part to inspect inventory. An ETA change can leave the physical count unchanged.
+
+In the running factory, the admin's Light, Normal and Busy settings allow up to one, three and five distinct component–warehouse pairs per check. Kafka delivers each command separately. Operations are processed in sequence. A check can have fewer events when no more orders, shipments or sales are eligible. Demand surges group previously budgeted units. Total extra sales remain capped at 25% of typical daily usage per stockpoint, rounded up.
+
+The continuous factory can issue an early warning at the next score update when a component is critical, has at most one day of stock at positive usage, meets the score threshold and has at least two signals (or the configured minimum if higher). Cooldowns and existing cases still apply. Historical benchmark results use the original alert policy.
+
 Use [the Kafka setup guide](KAFKA_SETUP.md) to run a separate, writable copy of the synthetic portfolio. The standard startup below works without Kafka. In **Data Health → Real-Time Event Monitoring**, an administrator can start or pause the simulator. Planners can watch shipment, inventory, supplier and demand updates, compare scores and open resulting alerts. Kafka carries messages. SupplyPulse runs the saved predictors and alert rules. All example events are simulated.
 
 [Architecture and viva example](KAFKA_ARCHITECTURE.md) · [Reproduce the alert](KAFKA_TESTING.md) · [Implementation report](KAFKA_REPORT.md)
@@ -130,7 +136,7 @@ The backup order reduces the expected shortage by **100 valves**. It arrives on 
 
 | Question | Where to look |
 | --- | --- |
-| What needs attention first? | **Overview** ranks alerts and shows supplier and port locations. **Alerts & Actions** lets you inspect evidence, claim an alert, snooze it or record a resolution. |
+| What needs attention first? | **Overview** ranks alerts and shows supplier and port locations. **Alerts & Actions** lets planners select **Take ownership** on an unclaimed alert. Use **Status → My cases** to see your assignments. Other planners can inspect the case. Only the assigned planner can submit a proposal or make planner edits. Managers and admins can reassign an active case and review proposals. |
 | How long will stock last? | **Inventory & Demand** compares stock on hand, safety stock and expected demand. |
 | What is causing the delay? | **Orders**, **Shipments** and **Suppliers** show promised dates, deliveries and supplier performance. |
 | What can we do about it? | **Scenario Lab** compares the current plan, a disruption and a response. **Executive Scorecard** summarizes supplier risk and exposure. |

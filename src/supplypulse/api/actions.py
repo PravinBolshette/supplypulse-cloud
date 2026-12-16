@@ -10,6 +10,7 @@ from pydantic import BaseModel, Field
 from supplypulse.api.proposals import rows
 from supplypulse.auth import get_permissions_for_role
 from supplypulse.db import get_connection
+from supplypulse.ownership import lock_cases, planner_access
 
 
 class PlannerReview(BaseModel):
@@ -36,7 +37,7 @@ def build_router(require_permission, get_alert, audit):
 
     @router.get("/alerts/{alert_id}/action")
     def action(alert_id: int, user=Depends(require_permission("alerts.read"))):
-        get_alert(alert_id)
+        case = get_alert(alert_id)
         conn = get_connection()
         try:
             with conn.cursor() as cur:
@@ -47,7 +48,9 @@ def build_router(require_permission, get_alert, audit):
                     cur.execute("""SELECT * FROM serving.mitigation_proposals WHERE alert_id=%s
                                    ORDER BY revision DESC""", (alert_id,))
                     current["revisions"] = rows(cur)
-                allowed = TRANSITIONS.get(current["state"], ()) if "alerts.acknowledge" in get_permissions_for_role(user.role) else ()
+                can_edit = ("alerts.acknowledge" in get_permissions_for_role(user.role)
+                            and planner_access(user.role, user.user, case.get("assigned_owner")))
+                allowed = TRANSITIONS.get(current["state"], ()) if can_edit else ()
                 current["next_states"] = [state for state in allowed if state != "verified_complete" or user.role in ("manager", "admin")]
                 return current
         finally:
@@ -56,6 +59,7 @@ def build_router(require_permission, get_alert, audit):
     @router.put("/alerts/{alert_id}/review")
     def review(alert_id: int, body: PlannerReview, user=Depends(require_permission("alerts.acknowledge"))):
         with closing(get_connection()) as conn, conn, conn.cursor() as cur:
+            lock_cases(cur, user, [alert_id])
             cur.execute("SELECT review_outcome FROM serving.alerts WHERE alert_id=%s FOR UPDATE", (alert_id,))
             row = cur.fetchone()
             if row is None:
@@ -77,6 +81,7 @@ def build_router(require_permission, get_alert, audit):
         conn = get_connection()
         try:
             with conn.cursor() as cur:
+                lock_cases(cur, user, [alert_id])
                 cur.execute("SELECT * FROM serving.mitigation_actions WHERE alert_id=%s FOR UPDATE", (alert_id,))
                 row = cur.fetchone()
                 if not row:
@@ -92,8 +97,6 @@ def build_router(require_permission, get_alert, audit):
                 cur.execute("""UPDATE serving.mitigation_actions SET state=%(state)s,owner=%(owner)s,
                     due_date=%(due_date)s,workflow_reference=%(workflow_reference)s,observed_result=%(observed_result)s,
                     realized_savings=%(realized_savings)s,updated_at=now() WHERE alert_id=%(alert_id)s""", merged)
-                if merged.get("owner"):
-                    cur.execute("UPDATE serving.alerts SET assigned_owner=%s WHERE alert_id=%s", (merged["owner"], alert_id))
                 audit(cur, user.user, "mitigation_" + body.state, alert_id,
                       {"from": previous["state"], **body.model_dump(mode="json"), "role": user.role})
             conn.commit()

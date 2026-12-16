@@ -30,7 +30,9 @@ def _alerts(conn, day, components, suppliers):
     refresh(conn, day)
     points = stockpoint_series(conn)
     points = points[points.component_id.isin(components)]
-    found = detect_alerts(add_signals(points), AlertParams.from_settings())
+    from supplypulse.streaming.erp import active
+    found = detect_alerts(add_signals(points), AlertParams.from_settings(),
+                          emergency_day=day if active() else None)
     series = supplier_series(conn)
     raw = detect_alerts(series[series.supplier_id.isin(suppliers)], supplier_alert_params(), entity="supplier_id")
     warnings = coalesce_alert_episodes(raw, entity="supplier_id", merge_gap_days=14, issuance_snapshot=True)
@@ -40,7 +42,8 @@ def _alerts(conn, day, components, suppliers):
         # Match the insert's natural key. Recalculations on the same day keep
         # the original alert evidence, including after a planner resolves it.
         issued = set(conn.execute(text("""SELECT entity_type,entity_id,coalesce(warehouse_id,'')
-            FROM serving.alerts WHERE as_of_date=:day"""), {"day": day}).all())
+            FROM serving.alerts WHERE as_of_date=:day OR
+            (entity_type='component' AND as_of_date<:day AND status<>'resolved' AND NOT is_shadow)"""), {"day": day}).all())
         found = found.loc[[
             ("component", row.component_id, row.warehouse_id) not in issued for row in found.itertuples()
         ]]

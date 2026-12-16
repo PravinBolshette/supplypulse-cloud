@@ -38,7 +38,7 @@ def panel(api):
         [
             html.H3("Synthetic operations · Kafka"),
             html.P(
-                "The interval controls how often the worker checks for eligible events. Extra sales are limited to 25% of typical daily use per stockpoint, rounded up. Real-time mode spreads that allowance across the day (IST)."
+                "Each interval checks for eligible operations at up to 1 (light), 3 (normal) or 5 (busy) distinct stockpoints. Orders and shipments take priority. Extra sales are limited to 25% of typical daily use per stockpoint, rounded up. Real-time mode spreads that allowance across the day (IST)."
             ),
             html.Div(
                 [
@@ -48,7 +48,7 @@ def panel(api):
                         [{"label": "All warehouses", "value": ""}] + [{"label": w, "value": w} for w in data["warehouses"]],
                     ),
                     field("seconds", "Interval", [{"label": f"{n} seconds", "value": n} for n in (30, 60, 300)]),
-                    field("intensity", "Sale size", ["light", "normal", "busy"]),
+                    field("intensity", "Activity level", ["light", "normal", "busy"]),
                     field("reliability", "On-time chance (%)"),
                     field("disruption", "Disruption chance (%)"),
                 ],

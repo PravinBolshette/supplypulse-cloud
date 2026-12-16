@@ -58,6 +58,9 @@ def revision_details(row):
 def panel(alert, action, profile):
     if not profile or profile.get("role") not in ("manager", "admin", "planner") or "_error" in action:
         return None
+    from supplypulse.ownership import planner_access
+    if not planner_access(profile["role"], profile.get("user"), alert.get("assigned_owner")):
+        return None
     planner = profile["role"] == "planner"
     history = action.get("revisions", [])
     latest = history[0] if history else None
@@ -71,7 +74,7 @@ def panel(alert, action, profile):
                                          *[revision_details(row) for row in history[1:]]]))
     editable = planner and action.get("state") in ("proposed", "rejected") and alert.get("status") != "resolved"
     if latest:
-        editable = editable and latest["decision"] == "rejected" and latest["submitted_by"] == profile["user"]
+        editable = editable and latest["decision"] == "rejected"
     review = not planner and latest and not latest["decision"]
     if editable:
         choices = [{"label": f"{option_title(o)} · {inr(o['estimated_cost'])}", "value": o["action_type"]}

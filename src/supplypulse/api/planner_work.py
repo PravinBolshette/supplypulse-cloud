@@ -1,4 +1,5 @@
 """Planner ownership, supplier commitments and current receipt-based coverage."""
+import json
 from dataclasses import replace
 from datetime import date
 
@@ -8,9 +9,15 @@ from sqlalchemy import text
 
 from supplypulse.api.deliveries import Delivery, record_delivery
 from supplypulse.db import get_engine
+from supplypulse.ownership import enforce
 from supplypulse.risk.case_updates import commitments, setup, track_promises
 from supplypulse.risk.planning_context import stock_plan
 from supplypulse.risk.receipts import outstanding_receipts
+
+
+class Assignment(BaseModel):
+    planner: str = Field(min_length=1, max_length=120)
+    expected_owner: str | None
 
 
 class Promise(BaseModel):
@@ -88,8 +95,42 @@ def build_router(permission, get_alert, invalidate):
         invalidate()
         return result
 
+    @router.get("/case-planners")
+    def planners(user=Depends(permission("mitigations.approve"))):
+        with get_engine().connect() as conn:
+            return {"planners": [dict(r) for r in conn.execute(text("""
+                SELECT username,full_name FROM dwh.users WHERE status='active' AND role='planner'
+                ORDER BY full_name,username""")).mappings()]}
+
+    @router.post("/alerts/{aid}/assign")
+    def assign(aid: int, body: Assignment, user=Depends(permission("mitigations.approve"))):
+        if user.role not in ("manager", "admin"):
+            raise HTTPException(403, "Manager or administrator required")
+        with get_engine().begin() as conn:
+            case = conn.execute(text("""SELECT assigned_owner,status FROM serving.alerts
+                WHERE alert_id=:a FOR UPDATE"""), {"a": aid}).first()
+            if not case:
+                raise HTTPException(404, "Alert not found")
+            if case.status == "resolved" or case.assigned_owner != body.expected_owner:
+                raise HTTPException(409, "Case changed or closed. Refresh before assigning.")
+            if not conn.execute(text("""SELECT 1 FROM dwh.users WHERE username=:u
+                    AND status='active' AND role='planner' FOR SHARE"""), {"u": body.planner}).first():
+                raise HTTPException(422, "Choose an active planner.")
+            if case.assigned_owner == body.planner:
+                return {"owner": body.planner}
+            conn.execute(text("UPDATE serving.alerts SET assigned_owner=:u WHERE alert_id=:a"),
+                         {"u": body.planner, "a": aid})
+            conn.execute(text("""INSERT INTO serving.audit_log(user_name,action,alert_id,details)
+                VALUES (:u,'assigned_planner',:a,CAST(:details AS jsonb))"""),
+                {"u": user.user, "a": aid, "details": json.dumps({"previous": case.assigned_owner,
+                                                                 "owner": body.planner})})
+        invalidate()
+        return {"owner": body.planner}
+
     @router.post("/alerts/{aid}/claim")
     def claim(aid: int, user=Depends(permission("alerts.acknowledge"))):
+        if user.role != "planner":
+            raise HTTPException(403, "Only planners can claim cases")
         with get_engine().begin() as conn:
             alert = conn.execute(text("SELECT assigned_owner,status FROM serving.alerts WHERE alert_id=:a FOR UPDATE"),
                                  {"a": aid}).mappings().first()
@@ -111,6 +152,11 @@ def build_router(permission, get_alert, invalidate):
         params = dict(a=aid, c=alert["entity_id"], w=alert["warehouse_id"], u=user.user, **body.model_dump())
         with get_engine().begin() as conn:
             conn.execute(text("SELECT pg_advisory_xact_lock(7823462)"))
+            case = conn.execute(text("SELECT assigned_owner,status FROM serving.alerts WHERE alert_id=:a FOR UPDATE"),
+                                {"a": aid}).first()
+            if not case or case.status == "resolved":
+                raise HTTPException(409, "Case is no longer active.")
+            enforce(user, case.assigned_owner)
             setup(conn)
             order = conn.execute(text("""SELECT qty_ordered,po_date FROM dwh.fact_orders WHERE order_id=:order_id
                 AND component_id=:c AND warehouse_id=:w FOR SHARE"""), params).first()

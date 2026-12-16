@@ -36,6 +36,7 @@ def setup(c):
       id uuid primary key, created timestamptz default now(), day date not null,
       command jsonb not null, state text default 'pending', touched timestamptz default now(),
       note text, attempts int default 0);
+      ALTER TABLE serving.business_events ADD COLUMN IF NOT EXISTS changes jsonb;
       CREATE INDEX IF NOT EXISTS business_created ON serving.business_events(created DESC);
       CREATE TABLE IF NOT EXISTS serving.schedule_runs(
       job text primary key, started timestamptz, finished timestamptz, result text)""")
@@ -63,6 +64,22 @@ def warehouses(c):
       WHERE date=(SELECT max(date) FROM dwh.fact_inventory_daily) ORDER BY 1""")
         )
     )
+
+
+def register_activity(routes, engine, require):
+    @routes.get("/business/activity")
+    def feed(warehouse_id: str = "", user=Depends(require("dashboard.read"))):
+        with engine.connect() as c:
+            if not c.scalar(text("SELECT to_regclass('serving.business_events')")):
+                return {"events": []}
+            rows = c.execute(text("""SELECT touched,CASE WHEN command->>'kind'='sale' AND command->>'rush'='true'
+                    THEN 'rush' ELSE command->>'kind' END AS kind,
+                command->>'component_id' AS component_id, command->>'warehouse_id' AS warehouse_id,
+                changes FROM serving.business_events
+                WHERE state='applied' AND changes IS NOT NULL AND day=(SELECT max(date) FROM dwh.fact_inventory_daily)
+                AND (:w='' OR command->>'warehouse_id'=:w)
+                ORDER BY touched DESC,id LIMIT 8"""), {"w": warehouse_id})
+            return {"events": [dict(row) for row in rows.mappings()]}
 
 
 def register(routes, engine, require):
@@ -169,6 +186,12 @@ def released(d, component, warehouse, cap, minute):
             lo = i + 1
         else:
             hi = i
+    # Some parts receive a single rush of three units within the daily limit.
+    # Keep the release schedule stable across restarts and intensity changes.
+    if cap >= 3 and slot(f"rush:{d}:{component}:{warehouse}", 0, 100) < 20:
+        first = slot(f"burst:{d}:{component}:{warehouse}", 0, cap - 2)
+        if first < lo < first + 3:
+            return first + 3
     return lo
 
 
@@ -231,7 +254,7 @@ REORDER = """i.on_hand+i.on_order<=greatest(coalesce(i.reorder_point,0),
     WHERE o.po_date=:d AND o.component_id=i.component_id AND o.warehouse_id=i.warehouse_id)"""
 
 
-def shipment_choice(c, d, cfg, rng, minute):
+def shipment_choice(c, d, cfg, rng, minute, used=()):
     rows = (
         c.execute(
             text("""SELECT o.component_id,o.warehouse_id,o.order_id,o.supplier_id,
@@ -244,7 +267,7 @@ def shipment_choice(c, d, cfg, rng, minute):
         WHERE (:w='' OR o.warehouse_id=:w) AND s.actual_arrival IS NULL AND s.ship_date<=:d
         AND s.status IN ('in_transit','delayed') AND o.status IN ('in_transit','partial','open')
         AND o.promised_date IS NOT NULL AND coalesce(o.qty_received,0)<o.qty_ordered
-        AND (s.promised_arrival<=:d+2 OR prior.command->>'kind'='delay')"""),
+        AND (s.promised_arrival<=:d+5 OR prior.command->>'kind'='delay')"""),
             dict(d=d, w=cfg.warehouse),
         )
         .mappings()
@@ -253,6 +276,8 @@ def shipment_choice(c, d, cfg, rng, minute):
     rows = list(rows)
     rng.shuffle(rows)
     for r in rows:
+        if (r["component_id"], r["warehouse_id"]) in used:
+            continue
         sid = r["shipment_id"]
         eta = r["promised_arrival"]
         if not eta:
@@ -294,28 +319,28 @@ def shipment_choice(c, d, cfg, rng, minute):
     return None
 
 
-def choose(c, d, cfg, rng):
+def choose(c, d, cfg, rng, used=()):
     args = dict(d=d, w=cfg.warehouse)
     minute = clock_minute()
-    shipment = shipment_choice(c, d, cfg, rng, minute)
+    shipment = shipment_choice(c, d, cfg, rng, minute, used)
     if shipment:
         return shipment
-    point = (
+    points = (
         c.execute(
             text(
                 """SELECT i.component_id,i.warehouse_id FROM dwh.fact_inventory_daily i
         JOIN dwh.supplier_components s USING(component_id)
         WHERE i.date=:d AND (:w='' OR i.warehouse_id=:w) AND """
                 + REORDER
-                + " ORDER BY i.on_hand,i.component_id,i.warehouse_id LIMIT 1"
+                + " ORDER BY i.on_hand,i.component_id,i.warehouse_id"
             ),
             args,
         )
         .mappings()
-        .first()
     )
-    if point:
-        return dict(point, kind="reorder")
+    for point in points:
+        if (point.component_id, point.warehouse_id) not in used:
+            return dict(point, kind="reorder")
     orders = c.execute(
         text("""SELECT o.order_id,o.component_id,o.warehouse_id FROM dwh.fact_orders o
         WHERE o.status='open' AND o.source='factory_simulation' AND o.po_date=:d
@@ -326,13 +351,37 @@ def choose(c, d, cfg, rng):
         args,
     ).mappings()
     for order in orders:
+        if (order.component_id, order.warehouse_id) in used:
+            continue
         if minute >= slot(f"dispatch:{d}:{order['order_id']}", 0, 1434):
             return dict(order, kind="dispatch")
     ready, _ = sales_room(c, d, cfg.warehouse, minute)
+    ready = [r for r in ready if r[:2] not in used]
     if ready:
         component, warehouse, room = rng.choice(ready)
-        units = rng.randint(1, min(room, {"light": 1, "normal": 2, "busy": 4}[cfg.intensity]))
-        return dict(kind="sale", component_id=component, warehouse_id=warehouse, units=units)
+        # A rush draws from released demand only. Never borrow from tomorrow.
+        rush = cfg.intensity != "light" and room >= 3
+        units = min(room, 6) if rush else rng.randint(1, min(room, {"light": 1, "normal": 2, "busy": 4}[cfg.intensity]))
+        return dict(kind="sale", component_id=component, warehouse_id=warehouse, units=units, rush=rush)
+
+
+def batch(c, d, cfg, rng):
+    used = set()
+    for _ in range({"light": 1, "normal": 3, "busy": 5}[cfg.intensity]):
+        cmd = choose(c, d, cfg, rng, used)
+        if not cmd:
+            break
+        used.add((cmd["component_id"], cmd["warehouse_id"]))
+        yield cmd
+
+
+def snapshot(c, d, cmd):
+    row = c.execute(text("""SELECT i.on_hand, r.score FROM dwh.fact_inventory_daily i
+        LEFT JOIN serving.risk_scores_stockpoint r ON r.component_id=i.component_id
+            AND r.warehouse_id=i.warehouse_id AND r.as_of_date=i.date
+        WHERE i.component_id=:component_id AND i.warehouse_id=:warehouse_id AND i.date=:day"""),
+        dict(cmd, day=d)).first()
+    return [float(v) if v is not None else None for v in row] if row else [None, None]
 
 
 def execute(c, d, key, p):
@@ -504,6 +553,7 @@ def consume(engine, key):
         if not row:
             return
         cfg = Settings(**c.scalar(text("SELECT config FROM serving.business_control")))
+        changes = None
         state, note = "cancelled", "Paused, stale date or changed order"
         if (
             cfg.enabled
@@ -513,16 +563,18 @@ def consume(engine, key):
         ):
             try:
                 with c.begin_nested():
+                    before = snapshot(c, row.day, row.command)
                     result = execute(c, row.day, key, row.command)
                     if result:
+                        changes = json.dumps({"before": before, "after": snapshot(c, row.day, row.command)})
                         state, note = "applied", result
             except Exception as exc:
                 logging.exception("Intraday event %s", key)
                 state, note = "failed", type(exc).__name__
         c.execute(
             text("""UPDATE serving.business_events SET state=:s,note=:n,touched=clock_timestamp(),
-                    attempts=attempts+1 WHERE id=:k"""),
-            dict(k=key, s=state, n=note),
+                    changes=cast(:changes as jsonb), attempts=attempts+1 WHERE id=:k"""),
+            dict(k=key, s=state, n=note, changes=changes),
         )
 
 
@@ -536,7 +588,7 @@ def queue(c):
         return
     old = c.execute(
         text("""SELECT id,state='pending' OR touched<now()-interval '60 seconds' resend
-        FROM serving.business_events WHERE state IN ('pending','sent') ORDER BY created LIMIT 1""")
+        FROM serving.business_events WHERE state IN ('pending','sent') ORDER BY created, (state='sent') DESC,id LIMIT 1""")
     ).first()
     if old:
         return str(old.id) if old.resend else None
@@ -548,16 +600,17 @@ def queue(c):
 
         if d != today():
             return
-    cmd = choose(c, d, cfg, random.SystemRandom())
+    first = None
     c.execute(text("UPDATE serving.business_control SET due=now()+:n*interval '1 second'"), dict(n=cfg.seconds))
-    if cmd:
+    for cmd in batch(c, d, cfg, random.SystemRandom()):
         key = str(uuid4())
+        first = first or key
         c.execute(
             text("""INSERT INTO serving.business_events(id,day,command)
           VALUES(:k,:d,cast(:p as jsonb))"""),
             dict(k=key, d=d, p=json.dumps(cmd)),
         )
-        return key
+    return first
 
 
 def main():
