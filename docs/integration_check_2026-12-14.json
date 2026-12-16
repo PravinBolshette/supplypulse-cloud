@@ -1,0 +1,296 @@
+{
+  "check_date": "2026-12-14",
+  "tests": {
+    "errors": "0",
+    "failures": "0",
+    "skipped": "0",
+    "tests": "435",
+    "time": "89.641"
+  },
+  "airflow_tasks": [
+    {
+      "dag_id": "supplypulse_daily_pipeline",
+      "task_id": "1_ingest_supplier_erp_updates",
+      "state": "success",
+      "run_id": "scheduled__2026-12-13T05:00:00+00:00",
+      "try_number": 1,
+      "start_date": "2026-12-14T09:42:14.807622+00:00",
+      "end_date": "2026-12-14T09:42:19.946947+00:00",
+      "seconds": 5.14
+    },
+    {
+      "dag_id": "supplypulse_daily_pipeline",
+      "task_id": "4a_ingest_weather_observations",
+      "state": "success",
+      "run_id": "scheduled__2026-12-13T05:00:00+00:00",
+      "try_number": 1,
+      "start_date": "2026-12-14T09:42:14.807622+00:00",
+      "end_date": "2026-12-14T09:43:02.36723+00:00",
+      "seconds": 47.56
+    },
+    {
+      "dag_id": "supplypulse_daily_pipeline",
+      "task_id": "4b_ingest_portwatch_maritime",
+      "state": "success",
+      "run_id": "scheduled__2026-12-13T05:00:00+00:00",
+      "try_number": 1,
+      "start_date": "2026-12-14T09:42:14.811859+00:00",
+      "end_date": "2026-12-14T09:42:36.823838+00:00",
+      "seconds": 22.01
+    },
+    {
+      "dag_id": "supplypulse_daily_pipeline",
+      "task_id": "2_ingest_orders_and_shipments",
+      "state": "success",
+      "run_id": "scheduled__2026-12-13T05:00:00+00:00",
+      "try_number": 1,
+      "start_date": "2026-12-14T09:42:21.936385+00:00",
+      "end_date": "2026-12-14T09:42:27.689469+00:00",
+      "seconds": 5.75
+    },
+    {
+      "dag_id": "supplypulse_daily_pipeline",
+      "task_id": "3_ingest_inventory_and_demand",
+      "state": "success",
+      "run_id": "scheduled__2026-12-13T05:00:00+00:00",
+      "try_number": 1,
+      "start_date": "2026-12-14T09:42:28.618798+00:00",
+      "end_date": "2026-12-14T09:42:33.552074+00:00",
+      "seconds": 4.93
+    },
+    {
+      "dag_id": "supplypulse_daily_pipeline",
+      "task_id": "4c_ingest_economic_indicators",
+      "state": "success",
+      "run_id": "scheduled__2026-12-13T05:00:00+00:00",
+      "try_number": 1,
+      "start_date": "2026-12-14T09:42:35.881291+00:00",
+      "end_date": "2026-12-14T09:45:36.784636+00:00",
+      "seconds": 180.9
+    },
+    {
+      "dag_id": "supplypulse_benchmark_init",
+      "task_id": "ingest_dataco_benchmark",
+      "state": "success",
+      "run_id": "scheduled__2026-11-01T00:00:00+00:00",
+      "try_number": 1,
+      "start_date": "2026-12-14T09:42:38.771876+00:00",
+      "end_date": "2026-12-14T09:42:51.136554+00:00",
+      "seconds": 12.36
+    },
+    {
+      "dag_id": "supplypulse_benchmark_init",
+      "task_id": "ingest_olist_benchmark",
+      "state": "success",
+      "run_id": "scheduled__2026-11-01T00:00:00+00:00",
+      "try_number": 1,
+      "start_date": "2026-12-14T09:42:53.402963+00:00",
+      "end_date": "2026-12-14T09:43:03.368308+00:00",
+      "seconds": 9.97
+    },
+    {
+      "dag_id": "supplypulse_weekly_retrain",
+      "task_id": "retrain_models_and_tune_thresholds",
+      "state": "success",
+      "run_id": "scheduled__2026-12-06T02:00:00+00:00",
+      "try_number": 1,
+      "start_date": "2026-12-14T09:43:03.845522+00:00",
+      "end_date": "2026-12-14T09:44:58.20753+00:00",
+      "seconds": 114.36
+    },
+    {
+      "dag_id": "supplypulse_daily_pipeline",
+      "task_id": "5_run_pre_feature_data_quality_contracts",
+      "state": "success",
+      "run_id": "scheduled__2026-12-13T05:00:00+00:00",
+      "try_number": 1,
+      "start_date": "2026-12-14T09:45:37.619382+00:00",
+      "end_date": "2026-12-14T09:45:41.988284+00:00",
+      "seconds": 4.37
+    },
+    {
+      "dag_id": "supplypulse_daily_pipeline",
+      "task_id": "6_build_point_in_time_features",
+      "state": "success",
+      "run_id": "scheduled__2026-12-13T05:00:00+00:00",
+      "try_number": 1,
+      "start_date": "2026-12-14T09:45:42.818108+00:00",
+      "end_date": "2026-12-14T09:45:51.388655+00:00",
+      "seconds": 8.57
+    },
+    {
+      "dag_id": "supplypulse_daily_pipeline",
+      "task_id": "7_verify_date_consistency",
+      "state": "success",
+      "run_id": "scheduled__2026-12-13T05:00:00+00:00",
+      "try_number": 1,
+      "start_date": "2026-12-14T09:45:51.859094+00:00",
+      "end_date": "2026-12-14T09:45:54.018848+00:00",
+      "seconds": 2.16
+    },
+    {
+      "dag_id": "supplypulse_daily_pipeline",
+      "task_id": "8_generate_demand_forecasts",
+      "state": "success",
+      "run_id": "scheduled__2026-12-13T05:00:00+00:00",
+      "try_number": 1,
+      "start_date": "2026-12-14T09:45:55.14603+00:00",
+      "end_date": "2026-12-14T09:46:16.641583+00:00",
+      "seconds": 21.5
+    },
+    {
+      "dag_id": "supplypulse_daily_pipeline",
+      "task_id": "9_score_suppliers_shipments_inventory",
+      "state": "success",
+      "run_id": "scheduled__2026-12-13T05:00:00+00:00",
+      "try_number": 1,
+      "start_date": "2026-12-14T09:46:17.151152+00:00",
+      "end_date": "2026-12-14T09:46:24.726823+00:00",
+      "seconds": 7.58
+    },
+    {
+      "dag_id": "supplypulse_daily_pipeline",
+      "task_id": "9b_verify_full_pipeline_date_consistency",
+      "state": "success",
+      "run_id": "scheduled__2026-12-13T05:00:00+00:00",
+      "try_number": 1,
+      "start_date": "2026-12-14T09:46:25.316322+00:00",
+      "end_date": "2026-12-14T09:46:27.326079+00:00",
+      "seconds": 2.01
+    },
+    {
+      "dag_id": "supplypulse_daily_pipeline",
+      "task_id": "9c_run_post_model_data_quality_checks",
+      "state": "success",
+      "run_id": "scheduled__2026-12-13T05:00:00+00:00",
+      "try_number": 1,
+      "start_date": "2026-12-14T09:46:28.366711+00:00",
+      "end_date": "2026-12-14T09:46:32.341474+00:00",
+      "seconds": 3.97
+    },
+    {
+      "dag_id": "supplypulse_daily_pipeline",
+      "task_id": "10_generate_and_validate_alerts",
+      "state": "success",
+      "run_id": "scheduled__2026-12-13T05:00:00+00:00",
+      "try_number": 1,
+      "start_date": "2026-12-14T09:46:33.489112+00:00",
+      "end_date": "2026-12-14T09:46:59.494759+00:00",
+      "seconds": 26.01
+    },
+    {
+      "dag_id": "supplypulse_daily_pipeline",
+      "task_id": "11_generate_evidence_mitigations_summary",
+      "state": "success",
+      "run_id": "scheduled__2026-12-13T05:00:00+00:00",
+      "try_number": 1,
+      "start_date": "2026-12-14T09:47:00.824192+00:00",
+      "end_date": "2026-12-14T09:47:05.863921+00:00",
+      "seconds": 5.04
+    },
+    {
+      "dag_id": "supplypulse_demo_disruption_simulation",
+      "task_id": "advance_operational_disruptions",
+      "state": "success",
+      "run_id": "manual__2026-12-14T09:47:37+00:00",
+      "try_number": 1,
+      "start_date": "2026-12-14T09:47:37.984449+00:00",
+      "end_date": "2026-12-14T09:47:42.103531+00:00",
+      "seconds": 4.12
+    },
+    {
+      "dag_id": "supplypulse_demo_disruption_simulation",
+      "task_id": "refresh_demo_pipeline",
+      "state": "success",
+      "run_id": "manual__2026-12-14T09:47:37+00:00",
+      "try_number": 1,
+      "start_date": "2026-12-14T09:47:43.19762+00:00",
+      "end_date": "2026-12-14T09:48:31.472092+00:00",
+      "seconds": 48.27
+    }
+  ],
+  "live_sources": [
+    {
+      "name": "Commodity prices",
+      "observed": "2026-11-30",
+      "eligible": "2026-12-14",
+      "applied": "2026-12-14",
+      "applied_count": 3,
+      "latest_count": 3,
+      "archive_count": 360
+    },
+    {
+      "name": "News",
+      "observed": "2026-12-14",
+      "eligible": "2026-12-14",
+      "applied": null,
+      "applied_count": 0,
+      "latest_count": 11,
+      "archive_count": 11
+    },
+    {
+      "name": "NY Fed GSCPI",
+      "observed": "2026-11-30",
+      "eligible": "2026-12-14",
+      "applied": "2026-12-14",
+      "applied_count": 1,
+      "latest_count": 1,
+      "archive_count": 120
+    },
+    {
+      "name": "PortWatch chokepoints",
+      "observed": "2026-12-06",
+      "eligible": "2026-12-14",
+      "applied": "2026-12-14",
+      "applied_count": 6,
+      "latest_count": 6,
+      "archive_count": 180
+    },
+    {
+      "name": "PortWatch ports",
+      "observed": "2026-12-04",
+      "eligible": "2026-12-14",
+      "applied": "2026-12-14",
+      "applied_count": 10,
+      "latest_count": 10,
+      "archive_count": 300
+    },
+    {
+      "name": "Weather",
+      "observed": "2026-12-13",
+      "eligible": "2026-12-14",
+      "applied": "2026-12-14",
+      "applied_count": 70,
+      "latest_count": 70,
+      "archive_count": 2100
+    },
+    {
+      "name": "World Bank LPI",
+      "observed": "2022-12-31",
+      "eligible": "2026-12-14",
+      "applied": "2026-12-14",
+      "applied_count": 11,
+      "latest_count": 11,
+      "archive_count": 77
+    }
+  ],
+  "training_candidate": "698cf4833ce202ee428156e575ddbd52464e99d0a734baf41009f985a5a79fce",
+  "unchanged_reference_sha256": {
+    "anomaly_iforest.joblib": "9fc09e135d268fbe783c6ba0b214499f957ed5eccb9a9780794f072788813ead",
+    "learned_supplier_weights.json": "702cfe6de89d5f3d3460449648fa294c90ad69a5d615d7c13da6d4487d1f13a9",
+    "shipment_calibrator.joblib": "8a19cb2e4b4e5733955e393a4c6d8ec10a9cac33a2994918f567cb8e3c618719",
+    "shipment_champion.json": "4c0c267c89cc902cf7b6c0692af8378a8ee2116c38bf5bffca863cf7f7e594b8",
+    "shipment_features.json": "749415ad50d94535ee5d85cce95ddae2da5a8d4d3062989efb557d1237e46848",
+    "shipment_lr.joblib": "205bede358ded36d21212f9fefa5a870f0fdb1366097e7c91055a5019476d90a",
+    "shipment_xgb.json": "0f3f5ee4fd22943e12a437ebb424d2401bf21db1a573a646e64a03600ef5e7dd",
+    "stockpoint_calibrator.joblib": "18c275af5347d3ed1de275da817c9b8d01546bf4f4549f26e1b0b0e322760c34",
+    "stockpoint_features.json": "559c5271c8f8802b797cecc4c29a78ef740ec6ff6180361f5cf94066837b78d1",
+    "stockpoint_xgb.json": "77b8ea062eaeec27656ee6e90c6043f438e3bb377311347482a1be0b229d28c1",
+    "supplier_calibrator.joblib": "5507faef168b369162240fc730847ca9f4bfa54bd1174285eb32735f2f494cea",
+    "supplier_champion.json": "d72ff7064af6f43580c7c01c7bb806be67d0f767ed9bbd736715052cf434cabe",
+    "supplier_features.json": "ee404dedff719e6ee26752c4fc772c4d6a6a3c2c30ebe4fd3095eceba1e52e99",
+    "supplier_lr.joblib": "5d67e142a6d33052d2ae38756dc22d8f6b4bf59ac9d32889df6a5b55310b5b26",
+    "supplier_xgb.json": "a4e84ce407639d824ab9d27dfe9ea4e27b2107e9d1a6ce8ba88fbf992c6f15cc",
+    "tuned_alert_thresholds.json": "873b9b8f285a03194b6453d82617f094c07e9083e65dd2aa9c19b0cb551b90f0"
+  }
+}

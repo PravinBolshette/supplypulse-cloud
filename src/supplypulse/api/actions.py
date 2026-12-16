@@ -1,4 +1,5 @@
 """Human-owned mitigation lifecycle and notification delivery receipts."""
+import os
 from contextlib import closing
 from datetime import date
 from typing import Literal
@@ -6,8 +7,10 @@ from typing import Literal
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field
 
+from supplypulse.api.proposals import rows
 from supplypulse.auth import get_permissions_for_role
 from supplypulse.db import get_connection
+from supplypulse.ownership import lock_cases, planner_access
 
 
 class PlannerReview(BaseModel):
@@ -34,14 +37,20 @@ def build_router(require_permission, get_alert, audit):
 
     @router.get("/alerts/{alert_id}/action")
     def action(alert_id: int, user=Depends(require_permission("alerts.read"))):
-        get_alert(alert_id)
+        case = get_alert(alert_id)
         conn = get_connection()
         try:
             with conn.cursor() as cur:
                 cur.execute("SELECT * FROM serving.mitigation_actions WHERE alert_id=%s", (alert_id,))
                 row = cur.fetchone()
                 current = dict(zip([d[0] for d in cur.description], row)) if row else {"state": "proposed", "alert_id": alert_id}
-                allowed = TRANSITIONS.get(current["state"], ()) if "alerts.acknowledge" in get_permissions_for_role(user.role) else ()
+                if current.get("proposal_version") and user.role in ("planner", "manager", "admin"):
+                    cur.execute("""SELECT * FROM serving.mitigation_proposals WHERE alert_id=%s
+                                   ORDER BY revision DESC""", (alert_id,))
+                    current["revisions"] = rows(cur)
+                can_edit = ("alerts.acknowledge" in get_permissions_for_role(user.role)
+                            and planner_access(user.role, user.user, case.get("assigned_owner")))
+                allowed = TRANSITIONS.get(current["state"], ()) if can_edit else ()
                 current["next_states"] = [state for state in allowed if state != "verified_complete" or user.role in ("manager", "admin")]
                 return current
         finally:
@@ -50,6 +59,7 @@ def build_router(require_permission, get_alert, audit):
     @router.put("/alerts/{alert_id}/review")
     def review(alert_id: int, body: PlannerReview, user=Depends(require_permission("alerts.acknowledge"))):
         with closing(get_connection()) as conn, conn, conn.cursor() as cur:
+            lock_cases(cur, user, [alert_id])
             cur.execute("SELECT review_outcome FROM serving.alerts WHERE alert_id=%s FOR UPDATE", (alert_id,))
             row = cur.fetchone()
             if row is None:
@@ -71,6 +81,7 @@ def build_router(require_permission, get_alert, audit):
         conn = get_connection()
         try:
             with conn.cursor() as cur:
+                lock_cases(cur, user, [alert_id])
                 cur.execute("SELECT * FROM serving.mitigation_actions WHERE alert_id=%s FOR UPDATE", (alert_id,))
                 row = cur.fetchone()
                 if not row:
@@ -86,8 +97,6 @@ def build_router(require_permission, get_alert, audit):
                 cur.execute("""UPDATE serving.mitigation_actions SET state=%(state)s,owner=%(owner)s,
                     due_date=%(due_date)s,workflow_reference=%(workflow_reference)s,observed_result=%(observed_result)s,
                     realized_savings=%(realized_savings)s,updated_at=now() WHERE alert_id=%(alert_id)s""", merged)
-                if merged.get("owner"):
-                    cur.execute("UPDATE serving.alerts SET assigned_owner=%s WHERE alert_id=%s", (merged["owner"], alert_id))
                 audit(cur, user.user, "mitigation_" + body.state, alert_id,
                       {"from": previous["state"], **body.model_dump(mode="json"), "role": user.role})
             conn.commit()
@@ -103,7 +112,12 @@ def build_router(require_permission, get_alert, audit):
             with conn.cursor() as cur:
                 cur.execute("SELECT notification_id,channel,status,attempts,next_retry_at,delivered_at "
                             "FROM serving.notification_outbox WHERE alert_id=%s", (alert_id,))
-                return {"deliveries": [dict(zip([d[0] for d in cur.description], row)) for row in cur.fetchall()]}
+                items = [dict(zip([d[0] for d in cur.description], row)) for row in cur.fetchall()]
+                if os.getenv("ERP_PILOT_WAREHOUSE") or os.getenv("ALERT_DELIVERY_ENABLED", "false").lower() != "true":
+                    for item in items:
+                        if item["status"] == "pending":
+                            item["sending_disabled"] = True
+                return {"deliveries": items}
         finally:
             conn.close()
 

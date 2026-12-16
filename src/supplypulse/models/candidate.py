@@ -11,14 +11,29 @@ from datetime import datetime, timezone
 from supplypulse.models.bundles import model_root, seal
 
 
-def train_candidate():
+def _runtime_version(name: str) -> str:
+    """Keep one XGBoost metadata key for the Windows and Linux distributions."""
+    try:
+        return importlib.metadata.version(name)
+    except importlib.metadata.PackageNotFoundError:
+        if name != "xgboost":
+            raise
+        return importlib.metadata.version("xgboost-cpu")
+
+
+CORE_STEPS = ("stockpoint", "supplier", "anomaly", "shipment")
+
+
+def train_candidate(steps=None):
+    steps = list(steps or CORE_STEPS)
+    if set(steps) - {*CORE_STEPS, "public"}:
+        raise ValueError("Unknown training step")
     training_id = uuid.uuid4().hex
     output = model_root() / "candidates" / training_id
     output.mkdir(parents=True)
     env = {**os.environ, "MODEL_OUTPUT_DIR": str(output), "MODEL_TRAINING_ID": training_id}
-    subprocess.run([sys.executable, "-m", "supplypulse.models.train",
-                    "stockpoint", "supplier", "anomaly", "shipment"], env=env, check=True)
-    metadata = {"runtime_versions": {name: importlib.metadata.version(name) for name in ("numpy", "pandas", "scikit-learn", "xgboost", "joblib")},
+    subprocess.run([sys.executable, "-m", "supplypulse.models.train", *steps], env=env, check=True)
+    metadata = {"runtime_versions": {name: _runtime_version(name) for name in ("numpy", "pandas", "scikit-learn", "xgboost", "joblib")},
                 "training_id": training_id, "created_at": datetime.now(timezone.utc).isoformat(),
                 "data_kind": os.getenv("TRAINING_DATA_KIND", "unclassified"),
                 "source_reference": os.getenv("TRAINING_SOURCE_REFERENCE", "unrecorded"),
@@ -36,6 +51,8 @@ def train_candidate():
     for path in output.glob("*_validation.json"):
         flatten(path.stem.removesuffix("_validation"), json.loads(path.read_text()))
     (output / "evaluation.json").write_text(json.dumps(metrics, indent=2))
+    if not set(CORE_STEPS).issubset(steps):
+        return {"candidate": str(output), "version": None, "promoted": False}
     manifest = seal(output)
     return {"candidate": str(output), "version": manifest["version"], "promoted": False}
 

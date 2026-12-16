@@ -83,7 +83,9 @@ def _rescore(conn, p, plan, model=None):
     frame["on_hand"], frame["on_order"] = p["on_hand"], p["on_order"]
     update_inventory_features(frame)
     try:
-        model = model or StockpointModel()
+        from supplypulse.streaming.champion import selected
+
+        model = selected(conn, p["as_of_date"], model or StockpointModel())
         probability = float(model.p_stock(frame)[0])
     except (OSError, ValueError, KeyError, RuntimeError) as exc:
         raise HTTPException(503, "Stockout model unavailable. Delivery was rolled back.") from exc
@@ -122,7 +124,12 @@ def _rescore(conn, p, plan, model=None):
 
 
 def record_delivery(conn, body, user):
-    conn.execute(text("SELECT pg_advisory_xact_lock_shared(7823462)"))
+    from supplypulse.streaming.erp import active, rescore
+
+    continuous = active()
+    # A full portfolio calculation must serialize with sales, imports and rollover.
+    conn.execute(text("SELECT pg_advisory_xact_lock(7823462)" if continuous
+                      else "SELECT pg_advisory_xact_lock_shared(7823462)"))
     payload = body.model_dump(mode="json")
     p = {**payload, "as_of_date": body.as_of_date, "received_id": "RCV-" + body.request_id.hex}
     # Serialize retries and the worst-warehouse rollup for this component.
@@ -187,9 +194,20 @@ def record_delivery(conn, body, user):
     remaining_plan = current_plan()
     if remaining_plan.loc[remaining_plan.order_id == body.order_id, "outstanding_qty"].sum() != balance:
         raise HTTPException(409, "The remaining shipment quantities need reconciliation. Delivery was rolled back.")
-    _rescore(conn, p, remaining_plan)
-    job = conn.scalar(text("""INSERT INTO serving.pipeline_jobs(steps,requested_by)
-        VALUES ('["delivery_risk_refresh"]',:user) RETURNING job_id"""), {"user": user})
+    if continuous:
+        scores = rescore(conn, body.as_of_date)
+        p.update(conn.execute(text("""SELECT score,level FROM serving.risk_scores_stockpoint
+            WHERE component_id=:component_id AND warehouse_id=:warehouse_id
+            AND as_of_date=:as_of_date"""), p).mappings().one())
+        # Keep the existing receipt status endpoint without queuing a second write.
+        job = conn.scalar(text("""INSERT INTO serving.pipeline_jobs
+            (steps,requested_by,status,started_at,ended_at,result)
+            VALUES ('["delivery_risk_refresh"]',:user,'success',now(),clock_timestamp(),cast(:scores AS jsonb))
+            RETURNING job_id"""), {"user": user, "scores": json.dumps(scores)})
+    else:
+        _rescore(conn, p, remaining_plan)
+        job = conn.scalar(text("""INSERT INTO serving.pipeline_jobs(steps,requested_by)
+            VALUES ('["delivery_risk_refresh"]',:user) RETURNING job_id"""), {"user": user})
     result = dict(job_id=job, order_id=body.order_id, remaining=balance, received=body.units, shipment_id=p["received_id"],
                   on_hand=p["on_hand"], score=p["score"], level=p["level"])
     details = dict(request_id=p["request_id"], request=payload, result=result)

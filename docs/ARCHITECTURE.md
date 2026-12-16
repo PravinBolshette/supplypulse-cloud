@@ -1,6 +1,6 @@
 # SupplyPulse System Architecture & Technical Specifications
 
-SupplyPulse is an enterprise-grade supply chain disruption early-warning, prescriptive mitigation, and resilience intelligence platform.
+SupplyPulse connects stock, deliveries and demand so a planner can investigate shortages and record a response. The fixed case uses a dated snapshot. The [continuous workspace](../CONTINUOUS.md) advances synthetic operations in a separate database.
 
 ---
 
@@ -9,54 +9,31 @@ SupplyPulse is an enterprise-grade supply chain disruption early-warning, prescr
 The ERP importer stores dated PO and shipment revisions in PostgreSQL. A shared receipt resolver supplies the feature builder, Scenario Lab, and the purchase-order shadow rule. Component alert episodes use separate state for each component and warehouse. The shadow run stores its issue-day inputs, required quantity, due date and buyer in the same transaction as its warning. FastAPI serves live alerts by default and exposes the shadow inbox through the order filter. Dash records the planner's disposition through the audited alert-review endpoint. [Receipt and persistence methods](RISK_METHODOLOGY.md) · [Order warning design](ORDER_WARNINGS.md)
 
 ```mermaid
-graph TD
-    subgraph Ingestion ["1. Operational & External Data Ingestion"]
-        ERP_MOD["ERP Connector (erp_loader.py): Incremental CSV / REST API"]
-        API_WX[Open-Meteo API: Live Weather & Forecast]
-        API_WB[World Bank API: Pink Sheet Commodities & FX]
-        CSV_PW[IMF PortWatch: 15 Ports, 28 Chokepoints]
-        CSV_FED[NY Fed GSCPI Index]
-        CSV_BENCH[Benchmark Init DAG: Olist & DataCo Logistics]
-    end
-
-    subgraph Storage ["2. PostgreSQL 15 Data Warehouse & Lineage Layers"]
-        RAW[(raw: watermarks, raw_ingest tables)]
-        STG[(staging: stg_weather, stg_commodities, stg_ports)]
-        DWH[(dwh: star schema facts & dimensions)]
-        FEAT[(features: supplier_daily, stockpoint_daily)]
-        SRV[(serving: risk scores, alerts, audit log, actions)]
-    end
-
-    subgraph Pipeline ["3. 11-Step Scheduled Orchestration Lineage (Airflow / CLI)"]
-        STEP1[1. Ingest Supplier ERP Updates]
-        STEP2[2. Ingest Orders & Shipments]
-        STEP3[3. Ingest Inventory & Demand]
-        STEP4[4. Ingest Weather & PortWatch Signals]
-        STEP5[5. Data Contracts & Reconciliation]
-        STEP6[6. Build Point-in-Time Features]
-        STEP7[7. Verify Pipeline Date Consistency]
-        STEP8[8. Generate Demand Forecasts]
-        STEP9[9. Score Suppliers, Shipments & Inventory]
-        STEP10[10. Generate & Validate Alerts]
-        STEP11[11. Evidence, Mitigations & Notifications]
-    end
-
-    subgraph Serving ["4. Applications & Serving APIs"]
-        API[FastAPI v1: REST API with Trusted RBAC & Pagination]
-        DASH[Plotly Dash: Interactive Command Center & KPI Glossary]
-        AUDIT[Recorded Operator Audit Log]
-    end
-
-    ERP_MOD -->|Validate, Dedup & Upsert| DWH
-    Ingestion -->|Watermark & Upsert| RAW
-    RAW -->|Clean & Deduplicate| STG
-    STG -->|Transform & Star Schema| DWH
-    DWH --> STEP1 --> STEP2 --> STEP3 --> STEP4 --> STEP5 --> STEP6 --> STEP7 --> STEP8 --> STEP9 --> STEP10 --> STEP11
-    STEP6 --> FEAT
-    STEP11 --> SRV
-    SRV --> API --> DASH
-    DASH -->|Operator Confirmations| API --> AUDIT --> SRV
+flowchart TD
+    Batch[Scheduled imports via Airflow or CLI] --> Validate[Validate and reconcile records]
+    Sales[Simulated ERP sales] --> API[FastAPI with role checks]
+    Files[Warehouse CSV or Excel] --> Validate
+    Factory[Python factory] --> Kafka[Kafka day events] --> Consumer[Validate and deduplicate]
+    Consumer --> Facts[(PostgreSQL orders, shipments, inventory and demand)]
+    Validate --> Facts
+    API -->|Sales and receipts| Facts
+    Public[Public providers] --> Archive[(Observation history with first retrieval time)]
+    Public --> Latest[Latest eligible readings] --> Facts
+    Facts --> Features[Features available on the scoring date]
+    Features --> Score[Supplier, stockpoint and shipment risk]
+    Score --> Results[(Scores, alerts, evidence and forecasts)]
+    Results --> API --> UI[Dash and exports]
+    UI -->|Review, propose or approve| API
+    API --> Audit[(Decisions and audit history)]
+    Results --> Compare[Compare predictions with completed outcomes]
+    Compare -->|Next operating day| Score
 ```
+
+### Which updates reach the planner?
+
+A stockpoint is one component in one warehouse. Receiving units changes that balance and queues a recalculation. The user can still inspect the original alert after the current score changes. A proposal or approval records a decision. Only a recorded movement changes physical stock. A manual resolution changes the work queue. The exposure calculation still includes each high or critical stockpoint until its risk falls.
+
+The connected workspace checks for committed updates every six seconds. Public history stores distinct versions of each observation. Only the current eligible feed can enter the next scoring cycle. The [streaming diagram](../KAFKA_ARCHITECTURE.md) covers retries, model selection and eligible dates. The [test record](../KAFKA_TESTING.md) separates automated checks, short local load tests and historical evaluations.
 
 ---
 

@@ -25,19 +25,42 @@ def _update(conn, table, where, values, keys):
 
 
 def _alerts(conn, day, components, suppliers):
+    from supplypulse.streaming.quotes import refresh
+
+    refresh(conn, day)
     points = stockpoint_series(conn)
     points = points[points.component_id.isin(components)]
-    found = detect_alerts(add_signals(points), AlertParams.from_settings())
+    from supplypulse.streaming.erp import active
+    found = detect_alerts(add_signals(points), AlertParams.from_settings(),
+                          emergency_day=day if active() else None)
     series = supplier_series(conn)
     raw = detect_alerts(series[series.supplier_id.isin(suppliers)], supplier_alert_params(), entity="supplier_id")
     warnings = coalesce_alert_episodes(raw, entity="supplier_id", merge_gap_days=14, issuance_snapshot=True)
     found = found[pd.to_datetime(found.created).dt.date == day]
     warnings = warnings[pd.to_datetime(warnings.created).dt.date == day]
     if len(found) or len(warnings):
+        # Match the insert's natural key. Recalculations on the same day keep
+        # the original alert evidence, including after a planner resolves it.
+        issued = set(conn.execute(text("""SELECT entity_type,entity_id,coalesce(warehouse_id,'')
+            FROM serving.alerts WHERE as_of_date=:day OR
+            (entity_type='component' AND as_of_date<:day AND status<>'resolved' AND NOT is_shadow)"""), {"day": day}).all())
+        found = found.loc[[
+            ("component", row.component_id, row.warehouse_id) not in issued for row in found.itertuples()
+        ]]
+        warnings = warnings.loc[[
+            ("supplier", row.supplier_id, "") not in issued for row in warnings.itertuples()
+        ]]
+    if len(found) or len(warnings):
         directory = pd.read_sql("SELECT supplier_id,backup_supplier_id FROM dwh.dim_supplier", conn).set_index("supplier_id")
         issue_detected_alerts(conn, found, warnings, directory, connection=conn.connection.driver_connection)
+    from supplypulse.risk.case_updates import follow_new, reverse_unconfirmed, setup, watch
+
+    setup(conn)
+    reverse_unconfirmed(conn,day)
     with conn.connection.cursor() as cur:
         resolve_recovered(cur)
+    follow_new(conn,day)
+    watch(conn,day)
 
 
 def refresh_delivery(conn, job):
@@ -48,19 +71,28 @@ def refresh_delivery(conn, job):
         JOIN dwh.fact_orders o ON o.order_id=a.details->'request'->>'order_id'
         WHERE a.action='record_delivery' AND a.details->'result'->>'job_id'=:job"""),
         {"job": str(job)}).mappings().one()
+    return refresh_scope(conn, receipt)
+
+
+def refresh_scope(conn, receipt, *, model=None, delivery=True):
+    """Re-score a locked component and supplier scope in the caller's transaction."""
     sid, day = receipt["supplier_id"], receipt["day"]
     keys = dict(receipt)
     plan = outstanding_receipts(conn, day)
     plan["date"] = pd.Timestamp(day)
     plan["overdue"] = (plan.date-plan.promised_date).dt.days.clip(lower=0)
-    history = delivery_observations(conn, sid)
-    # 120-day lead-time baseline plus its 45-day carry-forward window.
-    dates = pd.date_range(end=day, periods=166)
-    metrics = delivery_metrics(history, [sid], dates, plan[plan.supplier_id == sid])
-    operational = {name: float(values[sid].iloc[-1]) for name, values in metrics.items() if not name.startswith("y_")}
-    _update(conn, "features.supplier_daily", "supplier_id=:supplier_id AND as_of_date=:day", operational, keys)
-
-    model = Models()
+    if delivery:
+        history = delivery_observations(conn, sid)
+        # 120-day lead-time baseline plus its 45-day carry-forward window.
+        dates = pd.date_range(end=day, periods=166)
+        metrics = delivery_metrics(history, [sid], dates, plan[plan.supplier_id == sid])
+        operational = {name: float(values[sid].iloc[-1]) for name, values in metrics.items() if not name.startswith("y_")}
+        _update(conn, "features.supplier_daily", "supplier_id=:supplier_id AND as_of_date=:day", operational, keys)
+    else:
+        # Stream events preserve historical delivery measures and refresh all supplier mix inputs.
+        operational = SUP_MIX
+    from supplypulse.streaming.delay_models import selected_delays
+    model = selected_delays(conn, day, model or Models())
     # A changed supplier can affect every warehouse carrying one of its parts.
     points = conn.execute(text("""SELECT i.component_id,i.warehouse_id,i.on_hand,i.on_order
         FROM dwh.fact_inventory_daily i WHERE i.date=:day AND (i.component_id=:component_id OR EXISTS
@@ -95,6 +127,7 @@ def refresh_delivery(conn, job):
     probability = model.p_sup(sup)
     scores = scoring.supplier_score(probability, rule)
     anomalies = model.anomaly(sup)
+    sup["as_of_date"] = pd.to_datetime(sup.as_of_date)
     transit = score_open_shipments(conn, sup, model, pd.Timestamp(day))
     if not transit.empty:
         transit = transit[transit.supplier_id == sid]

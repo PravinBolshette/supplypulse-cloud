@@ -53,7 +53,8 @@ def test_unknown_freshness_is_not_green(monkeypatch, dq):
     from supplypulse.dashboard import app
     monkeypatch.setattr(app, "api", lambda path, **kwargs: dq if path == "/v1/dq/status" else {})
     rendered = str(app.page_overview({"user": "v", "permissions": []}))
-    assert "freshness unknown" in rendered
+    assert "Feed freshness and source checks" not in rendered
+    assert "Available snapshot checks passed" not in rendered
     assert "Data feeds current" not in rendered
 
 

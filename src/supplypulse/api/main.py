@@ -28,10 +28,12 @@ from sqlalchemy import text
 
 from supplypulse import __version__
 from supplypulse.api.actions import build_router
+from supplypulse.api.continuous import router as continuous_router
 from supplypulse.api.operations import build_router as build_operations_router
 from supplypulse.api.overview import CURRENT_RISK_JOIN
 from supplypulse.api.planner_work import build_router as build_planner_work_router
 from supplypulse.api.planning import build_router as build_planning_router
+from supplypulse.api.proposals import build_router as proposal_router
 from supplypulse.api.warehouse_files import build_router as build_warehouse_files_router
 from supplypulse.auth import (
     ROLE_HIERARCHY,
@@ -46,7 +48,9 @@ from supplypulse.auth import (
 )
 from supplypulse.config import allow_demo_auth, get_settings, validate_security
 from supplypulse.db import get_connection, get_engine
+from supplypulse.ownership import lock_cases
 from supplypulse.risk.prescriptive import PrescriptiveAction, canonical_alert
+from supplypulse.streaming import api as stream_api
 from supplypulse.users_db import (
     SessionStoreUnavailable,
     activate_user_account,
@@ -76,6 +80,21 @@ _inflight_lock = threading.Lock()
 # Thread-safe short-TTL response cache (keyed per engine instance & test isolation)
 _api_cache: dict[str, tuple[float, Any]] = {}
 _api_cache_lock = threading.Lock()
+_report_locks = {"orders": threading.Lock(), "scorecard": threading.Lock()}
+_live_reports = {}
+
+
+def _live_report(key, loader):
+    """Share identical portfolio reports only while their committed database revision matches."""
+    with _report_locks[key.split("-", 1)[0]]:
+        with ENG.connect().execution_options(isolation_level="REPEATABLE READ") as conn, conn.begin():
+            revision = conn.execute(text("SELECT count(*), max(transaction_id) FROM serving.live_changes")).one()
+            saved = _live_reports.get(key)
+            if saved is None or saved[:2] != (id(ENG), tuple(revision)):
+                payload = JSONResponse(loader(conn)).body
+                saved = (id(ENG), tuple(revision), payload)
+                _live_reports[key] = saved
+        return Response(content=saved[2], media_type="application/json")
 
 
 def invalidate_api_cache() -> None:
@@ -85,7 +104,7 @@ def invalidate_api_cache() -> None:
 
 
 def _cache_get_or_set(key: str, ttl_seconds: float, loader):
-    if get_settings().environment == "production":
+    if get_settings().environment == "production" or stream_api.enabled():
         return loader()  # No replica-local stale cache for operational reads.
     import os
     cache_key = f"{key}:{id(ENG)}:{os.getenv('PYTEST_CURRENT_TEST', '')}"
@@ -322,14 +341,12 @@ def latest(table: str, col: str = "as_of_date"):
     return df.d[0]
 
 
-_SD = {"obj": None, "t": 0.0}
-
-
 def scenario_data():
     from supplypulse.risk.scenarios import ScenarioData
-    if _SD["obj"] is None or time.time() - _SD["t"] > 600:
-        _SD["obj"], _SD["t"] = ScenarioData(ENG), time.time()
-    return _SD["obj"]
+    # Even the packaged sample accepts deliveries and warehouse imports.
+    # Read one consistent snapshot per run, including changes from other workers.
+    with ENG.connect().execution_options(isolation_level="REPEATABLE READ") as tx:
+        return ScenarioData(tx)
 
 
 # ------------------------------------------------------------------ Pydantic Response Models
@@ -439,6 +456,7 @@ class HumanAction(BaseModel):
 
 
 class ApproveAction(HumanAction):
+    estimate_id: str | None = None
     decision: Literal["approve", "reject"]
     action_type: str | None = None
 
@@ -528,7 +546,8 @@ def readiness():
         if exc.detail == "Pipeline outputs are not ready":
             raise
         raise HTTPException(503, "Pipeline outputs are unavailable") from exc
-    return {"status": "ready", "version": __version__, "mode": "historical_demo_outputs"}
+    return {"status": "ready", "version": __version__,
+            "mode": "simulated_factory" if stream_api.factory_mode() else "historical_demo_outputs"}
 
 
 @system_router.get("/version", response_model=VersionResponse)
@@ -971,6 +990,30 @@ def ingest_erp_webhook(
 ):
     """Operational ERP ingestion webhook connector accepting validated entity batches with idempotency and audit registry."""
     from supplypulse.ingestion.erp_loader import ERPLoader, record_registry_entry
+    from supplypulse.streaming.erp import active
+
+    if active():
+        import csv
+        import io
+
+        from supplypulse.api.warehouse_files import CsvFile, import_batch
+        if not records or len(records)>5000 or any(not r or any(isinstance(v,(dict,list)) for v in r.values()) for r in records):
+            raise HTTPException(422,"Send 1–5,000 flat ERP records.")
+        buf=io.StringIO()
+        writer=csv.DictWriter(buf,fieldnames=sorted(set().union(*(r.keys() for r in records))),lineterminator="\n")
+        writer.writeheader()
+        writer.writerows(records)
+        content=buf.getvalue()
+        if len(content)>2_000_000:
+            raise HTTPException(413,"ERP batch exceeds the upload limit.")
+        result=import_batch(entity_type,"save",CsvFile(name=f"webhook_{entity_type}.csv",content=content),
+                            auth_user,invalidate_api_cache)
+        if result["status"]=="invalid":
+            raise HTTPException(422,result["errors"])
+        return dict(status="success" if result["status"]=="imported" else "duplicate",entity_type=entity_type,
+                    total_received=len(records),upserted_count=result["added"]+result["updated"],
+                    duplicate_count=result["duplicates"],rejected_count=0,failed_db_writes=0,errors=[],
+                    batch_id=result["batch_id"],checksum=hashlib.sha256((entity_type+"\n"+content).encode()).hexdigest())
 
     canonical_payload = {
         "entity_type": entity_type,
@@ -1185,7 +1228,7 @@ def suppliers(
               FROM serving.risk_scores_supplier r JOIN dwh.dim_supplier s USING (supplier_id)
               LEFT JOIN serving.risk_scores_supplier p ON p.supplier_id=r.supplier_id AND p.as_of_date=r.as_of_date-7
               WHERE r.as_of_date=:d AND r.score>=:m AND (CAST(:lv AS text) IS NULL OR r.level=:lv)
-              ORDER BY r.score DESC LIMIT :n OFFSET :o""",
+              ORDER BY r.score DESC, r.supplier_id LIMIT :n OFFSET :o""",
            d=d, m=min_score, lv=level, n=actual_limit, o=actual_offset)
 
     response.headers["X-Total-Count"] = str(total_count)
@@ -1265,12 +1308,13 @@ def components(
     d = latest("serving.risk_scores_component")
     df = q("""SELECT r.component_id, c.component_name, c.category, c.criticality, r.score, r.level, r.ml_disruption_prob,
                      r.tti_days, r.warehouse_id, r.primary_supplier_id
-              FROM (SELECT cr.*, s.warehouse_id, s.primary_supplier_id FROM serving.risk_scores_component cr
+              FROM (SELECT DISTINCT ON (cr.component_id,cr.as_of_date) cr.*, s.warehouse_id, s.primary_supplier_id FROM serving.risk_scores_component cr
                     JOIN serving.risk_scores_stockpoint s ON s.component_id=cr.component_id AND s.as_of_date=cr.as_of_date
-                    AND s.score=cr.score) r JOIN dwh.dim_component c USING (component_id)
+                    AND s.score=cr.score WHERE cr.as_of_date=:d
+                    ORDER BY cr.component_id,cr.as_of_date,s.warehouse_id) r JOIN dwh.dim_component c USING (component_id)
               WHERE r.as_of_date=:d AND (CAST(:lv AS text) IS NULL OR r.level=:lv)
                 AND (CAST(:cr AS text) IS NULL OR c.criticality=:cr)
-              ORDER BY r.score DESC LIMIT :n OFFSET :o""",
+              ORDER BY r.score DESC, r.component_id LIMIT :n OFFSET :o""",
            d=d, lv=level, cr=criticality, n=actual_limit, o=actual_offset)
 
     total_df = q("SELECT count(DISTINCT component_id) as cnt FROM serving.risk_scores_component WHERE as_of_date=:d", d=d)
@@ -1337,14 +1381,16 @@ def component_inventory(component_id: str, days: int = Query(120, le=600), auth_
 
 @v1_router.get("/components/{component_id}/forecast")
 def component_forecast(component_id: str, history_days: int = 90, auth_user: UserContext = Depends(require_permission("inventory.read"))):
-    f = q("""SELECT generated_on,forecast_date, yhat, yhat_lower, yhat_upper FROM serving.forecasts WHERE component_id=:c
+    f = q("""SELECT generated_on,forecast_date, yhat, yhat_lower, yhat_upper, model_version FROM serving.forecasts WHERE component_id=:c
              AND generated_on=(SELECT max(generated_on) FROM serving.forecasts WHERE component_id=:c) ORDER BY forecast_date""", c=component_id)
     a = q("""SELECT date, sum(demand_qty) AS demand FROM dwh.fact_demand_daily WHERE component_id=:c
              AND date > (SELECT max(date) FROM dwh.fact_demand_daily) - :n GROUP BY 1 ORDER BY 1""", c=component_id, n=history_days)
     if f.empty:
         raise HTTPException(404, "no forecast for this component")
     m = q("SELECT metrics FROM serving.validation_results WHERE name='demand_forecast'")
+    method = f.pop("model_version").iloc[0] if "model_version" in f else None
     return {"component_id": component_id, "forecast": rec(f), "actual": rec(a),
+            "forecast_method": method,
             "model_quality": m.metrics[0].get("ensemble") if len(m) else None,
             "baseline_quality": m.metrics[0].get("seasonal_naive") if len(m) else None,
             "scope": "all_warehouses", "generated_on": str(f.generated_on.iloc[0])}
@@ -1355,7 +1401,7 @@ def component_forecast(component_id: str, history_days: int = 90, auth_user: Use
 def in_transit(min_score: float = 0, limit: int = Query(100, ge=1, le=1000),
                page: int = Query(1, ge=1), component_id: str | None = None, warehouse_id: str | None = None,
                order_id: str | None = None, auth_user: UserContext = Depends(require_permission("shipments.read"))):
-    date = latest("serving.risk_scores_shipment")
+    date = latest("dwh.fact_inventory_daily", "date")
     base = """ FROM serving.risk_scores_shipment r JOIN dwh.fact_shipments s USING (shipment_id)
               JOIN dwh.fact_orders o USING (order_id)
               LEFT JOIN dwh.dim_component c USING(component_id)
@@ -1382,16 +1428,24 @@ def in_transit(min_score: float = 0, limit: int = Query(100, ge=1, le=1000),
 @v1_router.get("/shipments/{shipment_id}/risk")
 def shipment_risk(shipment_id: str, auth_user: UserContext = Depends(require_permission("shipments.read"))):
     return one(q("""SELECT r.shipment_id, r.score, r.level, r.delay_prob, o.order_id, o.supplier_id, o.component_id,
-                           o.warehouse_id, o.promised_date
+                           o.warehouse_id, o.promised_date, r.as_of_date, r.model_version
                     FROM serving.risk_scores_shipment r
                     JOIN dwh.fact_shipments s USING (shipment_id)
                     JOIN dwh.fact_orders o USING (order_id)
-                    WHERE r.shipment_id=:s""", s=shipment_id),
+                    WHERE r.shipment_id=:s AND r.as_of_date=(SELECT max(date) FROM dwh.fact_inventory_daily)
+                      AND (s.actual_arrival IS NULL OR s.actual_arrival>r.as_of_date)""", s=shipment_id),
                "shipment (only in-transit shipments are scored)")
 
 
 @v1_router.get("/orders/analytics")
 def orders_analytics(months: int = Query(12, le=24), auth_user: UserContext = Depends(require_permission("orders.read"))):
+    from supplypulse.streaming.erp import active
+    if active() and 1 <= months <= 24:
+        return _live_report(f"orders-{months}", lambda conn: _orders_report(months, conn))
+    return _orders_report(months)
+
+
+def _orders_report(months, conn=None):
     # Each lot belongs to its receipt month. Legacy single-lot records store received units on the PO.
     receipts = """WITH lots AS (
         SELECT s.*, count(*) OVER (PARTITION BY s.order_id) AS lot_count FROM dwh.fact_shipments s
@@ -1403,7 +1457,7 @@ def orders_analytics(months: int = Query(12, le=24), auth_user: UserContext = De
                                    AND (SELECT max(date) FROM dwh.fact_inventory_daily)
     )"""
     def aggregate(group_key, extra_join="", order_by="1"):
-        return q(receipts + f""", orders AS (
+        sql = receipts + f""", orders AS (
             SELECT {group_key} AS bucket,r.order_id,max(r.qty_ordered) AS ordered,max(r.unit_price) AS price,
                    CASE WHEN count(r.units)=count(*) THEN sum(r.units) END AS received,
                    max(r.delay_days) AS delay FROM receipts r {extra_join} GROUP BY 1,2
@@ -1413,7 +1467,10 @@ def orders_analytics(months: int = Query(12, le=24), auth_user: UserContext = De
                  round(100*sum(received)::numeric/nullif(sum(ordered) FILTER (WHERE received IS NOT NULL),0),1) AS fill_rate_pct,
                  round(avg(delay)::numeric,2) AS avg_delay_days,
                  CASE WHEN count(received)=count(*) THEN round(sum(received*price)::numeric,0) END AS spend
-          FROM orders GROUP BY bucket ORDER BY {order_by}""", n=months * 30)
+          FROM orders GROUP BY bucket ORDER BY {order_by}"""
+        if conn is not None:
+            return pd.read_sql(text(sql), conn, params={"n": months * 30})
+        return q(sql, n=months * 30)
     monthly = aggregate("date_trunc('month',r.actual_arrival)::date").rename(columns={"bucket":"month"})
     by_sup = aggregate("r.supplier_id", order_by="late_pct DESC NULLS LAST LIMIT 15").rename(columns={"bucket":"supplier_id"})
     by_cat = aggregate("c.category", "JOIN dwh.dim_component c USING(component_id)",
@@ -1464,6 +1521,7 @@ def alerts(
     response: Response,
     current_as_of: date | None = None,
     include_current: bool = False,
+    mine: bool = False,
     status: str | None = None,
     level: str | None = None,
     entity_type: str | None = None,
@@ -1488,6 +1546,9 @@ def alerts(
                       AND (CAST(:ei AS text) IS NULL OR entity_id=:ei)
                       AND (CAST(:wh AS text) IS NULL OR warehouse_id=:wh)"""
     filters = dict(st=status, lv=level, et=entity_type, ei=entity_id, wh=warehouse_id, risk_day=snapshot)
+    if mine:
+        scope += " AND a.assigned_owner=:mine"
+        filters["mine"] = auth_user.user
     total_df = q("SELECT count(*) as cnt " + scope, **filters)
     total_count = int(total_df.cnt[0]) if not total_df.empty else 0
 
@@ -1582,6 +1643,9 @@ def evidence(alert_id: int, auth_user: UserContext = Depends(require_permission(
     except Exception:
         pass
 
+    if include_current and a.get("status")!="resolved":
+        from supplypulse.risk.repricing import priced_alert
+        a=priced_alert(dict(a,issued_options=a.get("prescriptive_action_options") or []))
     return {
         "alert": a,
         "summary": summ.description.iloc[0] if len(summ) else None,
@@ -1609,12 +1673,23 @@ def _change_status(alert_id: int, body: HumanAction, status: str, action: str, a
     conn = get_connection()
     try:
         with conn.cursor() as cur:
+            lock_cases(cur, auth_user, [alert_id])
             cur.execute(
                 "UPDATE serving.alerts SET status=%s, "
                 "resolved_at = CASE WHEN %s='resolved' THEN now() ELSE resolved_at END "
-                "WHERE alert_id=%s", (status, status, alert_id)
+                "WHERE alert_id=%s AND status<>'resolved'", (status, status, alert_id)
             )
+            if cur.rowcount==0:
+                raise HTTPException(409,"This case has already closed.")
             _audit(cur, audit_user, action, alert_id, {"note": body.note, "new_status": status, "role": auth_user.role, "submitted_name": body.user})
+            if status=="resolved":
+                cur.execute("SELECT to_regclass('serving.case_updates')")
+                if cur.fetchone()[0]:
+                    cur.execute("""INSERT INTO serving.case_updates(alert_id,day,kind,message,recipients)
+                        SELECT a.alert_id,(SELECT max(date) FROM dwh.fact_inventory_daily),'resolved',
+                        'Closed by a user. Review any pending action before proceeding.',
+                        array_remove(ARRAY[a.assigned_owner] || ARRAY(SELECT submitted_by FROM serving.mitigation_proposals
+                            WHERE alert_id=a.alert_id),NULL) FROM serving.alerts a WHERE a.alert_id=%s""",(alert_id,))
         conn.commit()
     finally:
         conn.close()
@@ -1633,6 +1708,7 @@ def bulk_acknowledge(body: BulkAcknowledgeAction, auth_user: UserContext = Depen
     updated_ids: list[int] = []
     try:
         with conn.cursor() as cur:
+            lock_cases(cur, auth_user, unique_ids)
             cur.execute(
                 "UPDATE serving.alerts SET status='acknowledged' "
                 "WHERE alert_id = ANY(%s) AND status='open' RETURNING alert_id",
@@ -1666,13 +1742,16 @@ def snooze(alert_id: int, body: SnoozeAction, auth_user: UserContext = Depends(r
     snoozed_until_val = None
     try:
         with conn.cursor() as cur:
+            lock_cases(cur, auth_user, [alert_id])
             cur.execute(
                 "UPDATE serving.alerts SET status='snoozed', snoozed_until = now() + make_interval(days => %s) "
-                "WHERE alert_id=%s RETURNING snoozed_until",
+                "WHERE alert_id=%s AND status<>'resolved' RETURNING snoozed_until",
                 (int(body.snooze_days), alert_id),
             )
             row = cur.fetchone()
-            snoozed_until_val = str(row[0]) if row else None
+            if not row:
+                raise HTTPException(409,"This case has already closed.")
+            snoozed_until_val = str(row[0])
             _audit(cur, audit_user, "snooze", alert_id, {"snooze_days": body.snooze_days, "snoozed_until": snoozed_until_val, "note": body.note, "role": auth_user.role})
         conn.commit()
     finally:
@@ -1692,7 +1771,8 @@ def approve_action(alert_id: int, body: ApproveAction, auth_user: UserContext = 
     """Approve or reject prescriptive mitigation. Requires permission 'mitigations.approve'."""
     if not body.confirm:
         raise HTTPException(400, "confirm must be true: operator confirmation is required")
-    a = _get_alert_or_404(alert_id)
+    from supplypulse.risk.repricing import priced_alert
+    a = priced_alert(_get_alert_or_404(alert_id))
     options = a.get("prescriptive_action_options") or []
     costed = [o for o in options if o.get("estimated_cost") is not None and o.get("feasibility") != "unavailable"]
     if body.action_type is None:
@@ -1707,12 +1787,17 @@ def approve_action(alert_id: int, body: ApproveAction, auth_user: UserContext = 
     conn = get_connection()
     try:
         with conn.cursor() as cur:
+            if body.decision=="approve" and a.get("estimate_id"):
+                from supplypulse.api.proposals import lock_alert
+                if lock_alert(cur,alert_id)=="resolved" or priced_alert(a)["estimate_id"]!=body.estimate_id or body.estimate_id!=a["estimate_id"]:
+                    raise HTTPException(409,"Case closed or estimates changed. Review current costs before approval.")
             cur.execute("""INSERT INTO serving.mitigation_actions(alert_id,state) VALUES (%s,%s)
                 ON CONFLICT(alert_id) DO UPDATE SET state=EXCLUDED.state,updated_at=now()
-                WHERE serving.mitigation_actions.state IN ('proposed','approved','rejected')""",
+                WHERE serving.mitigation_actions.proposal_version=0
+                AND serving.mitigation_actions.state IN ('proposed','approved','rejected')""",
                 (alert_id, "approved" if body.decision == "approve" else "rejected"))
             if cur.rowcount != 1:
-                raise HTTPException(409, "Action is already assigned or in progress")
+                raise HTTPException(409, "Review the submitted proposal or check the implementation status")
             _audit(cur, audit_user, f"{body.decision}_mitigation", alert_id,
                    {"selected_action": selected, "recommended_action": a.get("recommended_action"), "note": body.note, "role": auth_user.role, "submitted_name": body.user})
         conn.commit()
@@ -1783,10 +1868,24 @@ def timeline(entity_type: Literal["component", "supplier"], entity_id: str, days
 def scorecard(auth_user: UserContext = Depends(require_permission("scorecard.read"))):
     """Retrieve Supplier Scorecard KPIs and Portfolio Concentration Analytics (OTIF, CV, HHI, Spend at Risk)."""
     from supplypulse.risk.scorecard import compute_supplier_scorecard
+    from supplypulse.streaming.erp import active
+    if active():
+        return _live_report("scorecard", lambda conn: safe(compute_supplier_scorecard(conn)))
     return _cache_get_or_set("scorecard", 30.0, lambda: safe(compute_supplier_scorecard(ENG)))
 
 
 # ------------------------------------------------------------------ Scenarios & Simulation
+@v1_router.get("/scenarios/suppliers")
+def scenario_suppliers(auth_user: UserContext = Depends(require_permission("scenarios.run"))):
+    """Use exactly the dated receipt balances and stockpoints available to the simulator."""
+    from supplypulse.risk.scenarios import SCHEDULE_FIELDS
+    sd = scenario_data()
+    receipts = sd.orders.dropna(subset=SCHEDULE_FIELDS)
+    points = pd.MultiIndex.from_frame(receipts[["component_id", "warehouse_id"]])
+    eligible = receipts.loc[points.isin(sd.inv.index) & (receipts.outstanding_qty > 0)]
+    return {"as_of_date": str(sd.asof.date()), "supplier_ids": sorted(eligible.supplier_id.unique())}
+
+
 @v1_router.get("/scenarios/presets")
 def scenario_presets(auth_user: UserContext = Depends(require_permission("scenarios.run"))):
     """List available pre-configured disruption scenarios."""
@@ -1895,49 +1994,55 @@ def model_monitoring(auth_user: UserContext = Depends(require_permission("monito
 
 
 @v1_router.get("/backtest")
-def real_event_backtest(auth_user: UserContext = Depends(require_permission("monitoring.read"))):
-    """Retrieve historical real-event backtests (Red Sea 2023-2024 and Covid Port Congestion)."""
+def real_event_backtest(auth_user: UserContext = Depends(require_permission("monitoring.read")), preview: bool = False):
+    """Return the historical replay, or a fast dated preview while raw files need processing."""
+    from supplypulse.api.benchmarks import portwatch
     from supplypulse.risk.backtest import run_all_backtests
 
-    def load():
-        try:
-            return {**safe(run_all_backtests()), "source": "raw_files"}
-        except FileNotFoundError:
-            return saved_validation("historical_backtests") or {
-                "status": "unavailable", "message": "PortWatch source files and saved replay results are unavailable."
-            }
+    def saved():
+        return saved_validation("historical_backtests") or {
+            "status": "unavailable", "message": "PortWatch source files and saved replay results are unavailable."
+        }
 
-    return _cache_get_or_set("backtest", 60.0, load)
+    return portwatch.read(lambda: {**safe(run_all_backtests()), "source": "raw_files"}, saved, preview)
 
 
 @v1_router.get("/real-data-track")
-def real_data_track(min_orders: int = 5, limit: int = 100, auth_user: UserContext = Depends(require_permission("monitoring.read"))):
-    """Retrieve real non-synthetic supplier scorecard results on Olist logistics orders."""
+def real_data_track(min_orders: int = 5, limit: int = 100,
+                    auth_user: UserContext = Depends(require_permission("monitoring.read")), preview: bool = False):
+    """Preview and reuse only the default Olist report. Custom queries always use their own parameters."""
+    from supplypulse.api.benchmarks import olist
     from supplypulse.models.real_data_track import packaged_seller_benchmark, score_olist_sellers
 
-    def load():
-        try:
-            return {**safe(score_olist_sellers(min_orders=min_orders, limit=limit)), "source": "raw_olist"}
-        except FileNotFoundError:
-            if (min_orders, limit) == (5, 100):
-                from supplypulse.models.real_data_track import SUMMARY_PATH
-                corrected = SUMMARY_PATH.with_name("olist_seller_scorecard.json")
-                if corrected.is_file():
-                    return json.loads(corrected.read_text(encoding="utf-8"))
-                saved = saved_validation("olist_real_data_track")
-                if saved is not None and (saved.get("total_sellers_evaluated") is not None or saved.get("sellers_scored") == 0):
-                    return saved
-                public = saved_validation("public_benchmarks") or {}
-                scorecard = public.get("olist_real_seller_scorecard")
-                if isinstance(scorecard, dict) and (scorecard.get("total_sellers_evaluated") is not None or scorecard.get("sellers_scored") == 0):
-                    return {**scorecard, "source": public["source"], "recorded_at": public["recorded_at"]}
-                archived = packaged_seller_benchmark()
-                if archived:
-                    return archived
-            return {"status": "unavailable", "source": "unavailable",
-                    "detail": "Olist order files and a saved benchmark for these parameters are unavailable."}
+    def calculate():
+        return {**safe(score_olist_sellers(min_orders=min_orders, limit=limit)), "source": "raw_olist"}
 
-    return _cache_get_or_set(f"real_data_track:{min_orders}:{limit}", 60.0, load)
+    unavailable = {"status": "unavailable", "source": "unavailable",
+                   "detail": "Olist order files and a saved benchmark for these parameters are unavailable."}
+    if (min_orders, limit) != (5, 100):
+        try:
+            return calculate()
+        except FileNotFoundError:
+            return unavailable
+
+    def saved():
+        from supplypulse.models.real_data_track import SUMMARY_PATH
+        corrected = SUMMARY_PATH.with_name("olist_seller_scorecard.json")
+        if corrected.is_file():
+            return json.loads(corrected.read_text(encoding="utf-8"))
+        saved = saved_validation("olist_real_data_track")
+        if saved is not None and (saved.get("total_sellers_evaluated") is not None or saved.get("sellers_scored") == 0):
+            return saved
+        public = saved_validation("public_benchmarks") or {}
+        scorecard = public.get("olist_real_seller_scorecard")
+        if isinstance(scorecard, dict) and (scorecard.get("total_sellers_evaluated") is not None or scorecard.get("sellers_scored") == 0):
+            return {**scorecard, "source": public["source"], "recorded_at": public["recorded_at"]}
+        archived = packaged_seller_benchmark()
+        if archived:
+            return archived
+        return unavailable
+
+    return olist.read(calculate, saved, preview)
 
 
 @v1_router.get("/ports/status")
@@ -2184,6 +2289,11 @@ async def lifespan(app: FastAPI):
             log.debug("Deferred auth table setup (%s)", exc)
     if s.environment != "production":
         _ensure_alert_snooze_schema()
+        from supplypulse.streaming.erp import active
+        if active():
+            from supplypulse.risk.case_updates import setup
+            with ENG.begin() as c:
+                setup(c)
     yield
 
 
@@ -2213,6 +2323,9 @@ app.add_middleware(
 async def audit_timing(request, call_next):
     import os
     import uuid
+    revision = request.headers.get("X-Workspace-Epoch")
+    if revision and os.getenv("MODE_EPOCH") and revision != os.environ["MODE_EPOCH"]:
+        return JSONResponse({"detail": "Workspace is switching"}, status_code=409)
     trace_id = uuid.uuid4().hex
     if (request.method not in ("GET", "HEAD", "OPTIONS") and request.cookies.get("sp_session")
             and not request.headers.get("Authorization") and not request.headers.get("X-API-Token")):
@@ -2233,8 +2346,11 @@ app.include_router(system_router, prefix="/v1")
 app.include_router(public_router, prefix="/v1")
 
 app.include_router(build_router(require_permission, _get_alert_or_404, _audit), prefix="/v1")
+app.include_router(proposal_router(require_permission, _get_alert_or_404, _audit), prefix="/v1")
 app.include_router(build_operations_router(require_permission), prefix="/v1")
 app.include_router(build_planner_work_router(require_permission, _get_alert_or_404, invalidate_api_cache), prefix="/v1")
 app.include_router(build_warehouse_files_router(require_permission, invalidate_api_cache), prefix="/v1")
 app.include_router(build_planning_router(require_permission, q, rec, latest), prefix="/v1")
+app.include_router(continuous_router(ENG, require_permission), prefix="/v1")
+app.include_router(stream_api.router(ENG, require_permission), prefix="/v1")
 app.include_router(v1_router, prefix="/v1")

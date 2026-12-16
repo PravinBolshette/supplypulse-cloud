@@ -5,7 +5,7 @@ from datetime import datetime, timezone
 from dash import dcc, html
 
 from supplypulse.dashboard import planning
-from supplypulse.formatting import inr_short
+from supplypulse.formatting import inr, inr_short
 
 
 def scope_controls(locations, selected):
@@ -53,6 +53,7 @@ def priority_queue(snapshot, current, warehouse):
         point = alert.get("current") or {}
         level = point.get("level")
         amount = point.get("expected_loss")
+        delay = point.get("delay_test") or {}
         score = point.get("score")
         cover = [planning.fmt(point.get("cover"), " days", 1)]
         if not component and point.get("component_id"):
@@ -68,8 +69,9 @@ def priority_queue(snapshot, current, warehouse):
                      html.Meter(value=score, min=0, max=100, title="Risk score out of 100") if score is not None else None],
                     className="ov-score"),
             html.Td(score_change(alert.get("score"), score)),
-            html.Td([html.Strong(inr_short(amount) if amount is not None else "Unavailable"),
-                     html.Small("Stockout loss" if component else "Supplier exposure")]),
+            html.Td([html.Strong(inr(amount) + " planned" if delay and amount is not None else inr_short(amount) if amount is not None else "Unavailable"),
+                     html.Small(f"7 days late · {inr(delay['expected_loss'])} · {delay['units']:g} units short")
+                     if delay.get("expected_loss") is not None else html.Small("Stockout loss" if component else "Supplier exposure")]),
             html.Td(cover, title="Stock on hand divided by average daily usage"),
             html.Td(dcc.Link("Investigate", href=f"/app/alerts?alert_id={alert['alert_id']}", className="ov-link")),
         ]))
@@ -112,3 +114,29 @@ def queue_snapshot(response, warehouse, owner, session_data):
         snapshots[key] = snapshot
         session_data["overview_queues"] = {"owner": owner, "snapshots": snapshots}
     return snapshot, True
+
+
+
+def activity_feed(data):
+    from supplypulse.dashboard.operations import local
+
+    names = {"sale": "Sale", "rush": "Demand surge", "dispatch": "Dispatched", "reorder": "Purchase order",
+             "receipt": "Delivery", "recovery": "Earlier arrival", "delay": "Delayed shipment"}
+
+    def change(pair, index):
+        return " → ".join(planning.fmt(pair[key][index], precision=index) for key in ("before", "after"))
+
+    rows = []
+    for e in data.get("events", []):
+        part, site = e["component_id"], e["warehouse_id"]
+        rows.append([local(e["touched"]), names.get(e["kind"], e["kind"]),
+                     planning.link(f"{part} · {site}", "inventory", component_id=part, warehouse_id=site),
+                     change(e["changes"], 0), change(e["changes"], 1)])
+    empty = "Activity unavailable. Retrying automatically." if "_error" in data else (
+        "Waiting for a new operation in this warehouse selection.")
+    return html.Section([
+        html.H3("Live factory activity"),
+        html.P("Latest synthetic operations today. Stock and risk show the values before and after each event."),
+        planning.grid(["Time (IST)", "Operation", "Component · warehouse", "Stock (units)", "Risk / 100"], rows)
+        if rows else html.P(empty, role="status"),
+    ], id="factory-activity", className="planner-panel")

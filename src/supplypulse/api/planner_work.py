@@ -1,4 +1,5 @@
 """Planner ownership, supplier commitments and current receipt-based coverage."""
+import json
 from dataclasses import replace
 from datetime import date
 
@@ -8,8 +9,15 @@ from sqlalchemy import text
 
 from supplypulse.api.deliveries import Delivery, record_delivery
 from supplypulse.db import get_engine
+from supplypulse.ownership import enforce
+from supplypulse.risk.case_updates import commitments, setup, track_promises
 from supplypulse.risk.planning_context import stock_plan
 from supplypulse.risk.receipts import outstanding_receipts
+
+
+class Assignment(BaseModel):
+    planner: str = Field(min_length=1, max_length=120)
+    expected_owner: str | None
 
 
 class Promise(BaseModel):
@@ -87,8 +95,42 @@ def build_router(permission, get_alert, invalidate):
         invalidate()
         return result
 
+    @router.get("/case-planners")
+    def planners(user=Depends(permission("mitigations.approve"))):
+        with get_engine().connect() as conn:
+            return {"planners": [dict(r) for r in conn.execute(text("""
+                SELECT username,full_name FROM dwh.users WHERE status='active' AND role='planner'
+                ORDER BY full_name,username""")).mappings()]}
+
+    @router.post("/alerts/{aid}/assign")
+    def assign(aid: int, body: Assignment, user=Depends(permission("mitigations.approve"))):
+        if user.role not in ("manager", "admin"):
+            raise HTTPException(403, "Manager or administrator required")
+        with get_engine().begin() as conn:
+            case = conn.execute(text("""SELECT assigned_owner,status FROM serving.alerts
+                WHERE alert_id=:a FOR UPDATE"""), {"a": aid}).first()
+            if not case:
+                raise HTTPException(404, "Alert not found")
+            if case.status == "resolved" or case.assigned_owner != body.expected_owner:
+                raise HTTPException(409, "Case changed or closed. Refresh before assigning.")
+            if not conn.execute(text("""SELECT 1 FROM dwh.users WHERE username=:u
+                    AND status='active' AND role='planner' FOR SHARE"""), {"u": body.planner}).first():
+                raise HTTPException(422, "Choose an active planner.")
+            if case.assigned_owner == body.planner:
+                return {"owner": body.planner}
+            conn.execute(text("UPDATE serving.alerts SET assigned_owner=:u WHERE alert_id=:a"),
+                         {"u": body.planner, "a": aid})
+            conn.execute(text("""INSERT INTO serving.audit_log(user_name,action,alert_id,details)
+                VALUES (:u,'assigned_planner',:a,CAST(:details AS jsonb))"""),
+                {"u": user.user, "a": aid, "details": json.dumps({"previous": case.assigned_owner,
+                                                                 "owner": body.planner})})
+        invalidate()
+        return {"owner": body.planner}
+
     @router.post("/alerts/{aid}/claim")
     def claim(aid: int, user=Depends(permission("alerts.acknowledge"))):
+        if user.role != "planner":
+            raise HTTPException(403, "Only planners can claim cases")
         with get_engine().begin() as conn:
             alert = conn.execute(text("SELECT assigned_owner,status FROM serving.alerts WHERE alert_id=:a FOR UPDATE"),
                                  {"a": aid}).mappings().first()
@@ -109,6 +151,13 @@ def build_router(permission, get_alert, invalidate):
         alert = get_alert(aid)
         params = dict(a=aid, c=alert["entity_id"], w=alert["warehouse_id"], u=user.user, **body.model_dump())
         with get_engine().begin() as conn:
+            conn.execute(text("SELECT pg_advisory_xact_lock(7823462)"))
+            case = conn.execute(text("SELECT assigned_owner,status FROM serving.alerts WHERE alert_id=:a FOR UPDATE"),
+                                {"a": aid}).first()
+            if not case or case.status == "resolved":
+                raise HTTPException(409, "Case is no longer active.")
+            enforce(user, case.assigned_owner)
+            setup(conn)
             order = conn.execute(text("""SELECT qty_ordered,po_date FROM dwh.fact_orders WHERE order_id=:order_id
                 AND component_id=:c AND warehouse_id=:w FOR SHARE"""), params).first()
             if alert["entity_type"] != "component" or not order:
@@ -125,24 +174,44 @@ def build_router(permission, get_alert, invalidate):
                 conn.execute(text("""INSERT INTO serving.audit_log(user_name,action,alert_id,details)
                     VALUES (:u,'recorded_delivery_promise',:a,jsonb_build_object('order',cast(:order_id as text),
                     'units',cast(:promised_units as int),'due',cast(:due_date as date)))"""), params)
+                track_promises(conn,conn.scalar(text("SELECT max(date) FROM dwh.fact_inventory_daily")),aid)
+        invalidate()
         return {"order_id": body.order_id}
 
     @router.get("/alerts/{aid}/promises")
     def promises(aid: int, user=Depends(permission("alerts.read"))):
         a = get_alert(aid)
         with get_engine().connect() as conn:
-            rows = conn.execute(text("""SELECT p.order_id,o.supplier_id,p.due_date,p.promised_units,
-                CASE WHEN count(*) FILTER(WHERE s.actual_arrival IS NOT NULL AND s.qty_received IS NULL)=0
-                     THEN coalesce(sum(s.qty_received),0) END AS received,
-                CASE WHEN count(*) FILTER(WHERE s.actual_arrival<=p.due_date AND s.qty_received IS NULL)=0
-                     THEN coalesce(sum(s.qty_received) FILTER(WHERE s.actual_arrival<=p.due_date),0) END AS received_by_due
-                FROM serving.delivery_promises p JOIN dwh.fact_orders o USING(order_id)
-                LEFT JOIN dwh.fact_shipments s ON s.order_id=p.order_id AND s.actual_arrival IS NOT NULL
-                  AND lower(coalesce(s.status,'')) NOT IN ('canceled','cancelled')
-                WHERE p.alert_id=:a GROUP BY p.order_id,o.supplier_id,p.due_date,p.promised_units ORDER BY p.due_date,p.order_id"""),
-                {"a": aid}).mappings()
-            items = [dict(r, remaining=max(0, r["promised_units"]-r["received"]) if r["received"] is not None else None)
-                     for r in rows]
+            items=list(commitments(conn,conn.scalar(text("SELECT max(date) FROM dwh.fact_inventory_daily")),aid))
             coverage = current_coverage(conn, a["entity_id"], a["warehouse_id"], items) if items else None
         return {"promises": items, "coverage": coverage}
+
+    def scope(user):
+        return dict(u=user.user,all_cases=user.role in ("admin","manager","viewer"))
+
+    @router.get("/case-updates")
+    def notifications(aid:int|None=None, before:int|None=None,user=Depends(permission("alerts.read"))):
+        with get_engine().connect() as c:
+            if not c.scalar(text("SELECT to_regclass('serving.case_updates')")):
+                return dict(items=[],unread=0)
+            items=c.execute(text("""SELECT n.id,n.day,n.alert_id,n.kind,n.message,a.entity_id,a.warehouse_id,
+              :u=ANY(n.seen) AS seen,count(*) FILTER(WHERE NOT :u=ANY(n.seen)) OVER() unread
+              FROM serving.case_updates n JOIN serving.alerts a USING(alert_id)
+              WHERE (:all_cases OR :u=ANY(n.recipients) OR a.assigned_owner=:u)
+                AND (cast(:aid as bigint) IS NULL OR n.alert_id=:aid)
+                AND (cast(:before as bigint) IS NULL OR n.id<:before)
+              ORDER BY n.id DESC LIMIT 50"""),dict(scope(user),aid=aid,before=before)).mappings().all()
+            return dict(items=items,unread=items[0].unread if items else 0)
+
+    @router.post("/case-updates/read")
+    def read(ids:list[int],user=Depends(permission("alerts.read"))):
+        if not ids or len(ids)>50:
+            raise HTTPException(422,"Choose up to 50 displayed updates")
+        with get_engine().begin() as c:
+            count=c.execute(text("""UPDATE serving.case_updates n SET seen=array_append(seen,:u)
+                FROM serving.alerts a WHERE n.alert_id=a.alert_id AND n.id=ANY(:ids)
+                AND (:all_cases OR :u=ANY(n.recipients) OR a.assigned_owner=:u)
+                AND NOT :u=ANY(n.seen)"""),dict(scope(user),ids=ids)).rowcount
+            return dict(marked=count)
+
     return router

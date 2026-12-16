@@ -104,6 +104,11 @@ def claude_summary(f: dict) -> str | None:
 
 
 def generate_summary(save: bool = True) -> dict:
+    from supplypulse.streaming.erp import active
+    if active():
+        from supplypulse.streaming.briefing import refresh_briefing
+        return refresh_briefing(get_engine(), save=save) or dict(
+            engine="pending", summary="Waiting for the current batch to finish.")
     f = collect_facts()
     txt = claude_summary(f)
     engine = "claude" if txt else "template"

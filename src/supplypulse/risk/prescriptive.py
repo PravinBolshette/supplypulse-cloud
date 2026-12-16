@@ -121,6 +121,18 @@ def calculate_expected_loss(
     }
 
 
+def delay_test(plan, probability, unit_cost, criticality):
+    """Use the same probability and impact assumptions for both schedules."""
+    delayed = plan.delayed_plan()
+    if delayed is None:
+        return None
+    loss = calculate_expected_loss(probability, plan.avg_daily_usage, plan.on_hand, unit_cost,
+                                   criticality, plan=delayed)
+    return dict(next_eta=(min(r.eta for r in delayed.receipts) - timedelta(days=7)).isoformat(),
+                units=round(loss["units_short"], 2), first_day=loss["first_shortage_date"],
+                expected_loss=loss["expected_loss_inr"])
+
+
 def generate_prescriptive_actions(
     expected_loss: float, units_short: float, unit_cost: float, backup_supplier_id: str | None = None,
     criticality: str = "B", p_stockout: float | None = None, on_hand: float | None = None,

@@ -61,6 +61,13 @@ def test_live_inbox_orders_by_action_date_and_records_planner_review(db_ready, m
             assert [a["alert_id"] for a in pilot] == ids[2:]
             path = f"{route}/{ids[2]}"
             review = {"outcome": "confirmed_risk", "note": "Supplier confirmed a missed dispatch"}
+            assert client.put(path + "/review", json=review).status_code == 403
+            assert client.post(path + "/claim").status_code == 200
+            assert client.post(f"{route}/{ids[0]}/claim").status_code == 200
+            mine = client.get(route, params={**query, "mine": True}).json()
+            assert mine["total"] == 1 and mine["alerts"][0]["alert_id"] == ids[0]
+            assert client.post(route + "/bulk-acknowledge", json={"confirm": True, "alert_ids": ids[:2]}).status_code == 403
+            assert client.get(f"{route}/{ids[0]}").json()["status"] == "open"
             assert client.put(path + "/review", json=review).status_code == 200
             assert client.get(path).json()["review_outcome"] == "confirmed_risk"
             history = client.get(path + "/history").json()["history"]

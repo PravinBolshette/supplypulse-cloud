@@ -8,6 +8,8 @@ scratch
 data/raw
 data/model_registry
 docs/jury
+docs/paper
+output
 tests
 dags
 docker

@@ -1,5 +1,4 @@
 """Interactive planner ownership, receipts, stockpoint detail and CSV imports."""
-import base64
 import hashlib
 
 from dash import Input, Output, State, ctx, dcc, html, no_update
@@ -19,7 +18,7 @@ def stockpoint_rows(response):
         rows.append([item["component_name"] or item["component_id"], item["component_id"], item["warehouse_id"],
                      planning.fmt(item["score"], precision=1), item["level"], alert])
     return html.Section([html.H3("High and critical stockpoints"),
-                         html.P(f"An alert opens when its raise rule is met. The configured score threshold is {response['threshold']:g} and persistence rules also apply."),
+                         html.P(f"An alert opens when its raise rule is met. The configured score threshold is {response['threshold']:g} and persistence rules also apply. In the running factory, critical risk with at most one day of stock and multiple signals can trigger an earlier warning."),
                          planning.grid(["Component", "Component ID", "Warehouse", "Score", "Risk", "Related alert"], rows)],
                         className="planner-panel")
 
@@ -29,11 +28,11 @@ def promise_summary(data):
         return planning.notice(data["_error"])
     if "promises" not in data:
         return planning.notice("Delivery commitments are unavailable.")
-    rows = [[r[k] for k in ("order_id","due_date","promised_units","received_by_due","received","remaining")]
+    rows = [[r[k] for k in ("order_id","due_date","promised_units","received_by_due","received","remaining","status")]
             for r in data["promises"]]
     cov = data["coverage"]
     return html.Div([
-        planning.grid(["Purchase order","Due date","Promised units","Received by due date","Received to date","Still due"], rows)
+        planning.grid(["Purchase order","Due date","Promised units","Received by due date","Received to date","Still due","Commitment status"], rows)
         if rows else html.P("No delivery commitments recorded for this alert."),
         html.Div([html.P(f"Estimated stock as of {cov['as_of']} using the inventory balance dated {cov['inventory_date']}."),
                   planning.metrics(("Units on hand", planning.fmt(cov["on_hand"], precision=1)),
@@ -42,11 +41,11 @@ def promise_summary(data):
         if cov else (html.P("Stock coverage is unavailable for these observations.") if rows else None)])
 
 
-def alert_tools(alert, can_edit, api):
+def alert_tools(alert, can_edit, api, role=None):
     aid = alert["alert_id"]
     unassigned = alert.get("assigned_owner") in (None, "", "planner_unassigned")
     claim = html.Button("Take ownership", id="claim-alert", n_clicks=0, className="sp-btn") if (
-        can_edit and unassigned and alert.get("status") != "resolved") else None
+        role == "planner" and unassigned and alert.get("status") != "resolved") else None
     panel = None
     if alert.get("entity_type") == "component":
         panel = html.Details([html.Summary("Supplier delivery commitments"),
@@ -59,17 +58,32 @@ def alert_tools(alert, can_edit, api):
             html.Div(id="promise-message",role="status"),
             html.Button("Refresh receipts",id="promise-refresh",n_clicks=0,className="sp-btn sp-btn-outline"),
             html.Div(promise_summary(api(f"/v1/alerts/{aid}/promises")),id="promise-results")
-        ],className="planner-panel")
-    return html.Div([claim,panel])
+        ],id="commitment-editor",className="planner-panel")
+    assignment = None
+    if role in ("manager", "admin") and alert.get("status") != "resolved":
+        result = api("/v1/case-planners")
+        options = [{"label": f"{p['full_name']} ({p['username']})", "value": p["username"]}
+                   for p in result.get("planners", []) if p["username"] != alert.get("assigned_owner")]
+        assignment = html.Section([
+            html.H3("Assign a planner" if unassigned else "Reassign case"),
+            dcc.Store(id="assignment-original", data={"id": aid, "owner": alert.get("assigned_owner")}),
+            dcc.Dropdown(id="case-planner", options=options, placeholder="Select an active planner"),
+            html.Button("Assign planner", id="assign-planner", n_clicks=0, className="sp-btn") if options else
+            html.P(result.get("_error") or "No other active planners available."),
+        ], className="planner-panel", key=str((aid, alert.get("assigned_owner"))))
+    elif role == "planner" and not can_edit:
+        assignment = html.P("Take ownership to review or act on this case." if claim else
+                            "Read only. Only the assigned planner can edit this case.")
+    return html.Div([claim, assignment, panel])
 
 
 def import_page(user):
-    return html.Div([planning.title("Warehouse imports","Preview a CSV file, correct any errors, then save the records."),
+    return html.Div([planning.title("Warehouse imports","Preview a CSV or Excel file, correct any errors, then save the records."),
         planning.field("Record type",dcc.Dropdown(id="import-kind",options=[
             {"value":k,"label":v} for k,v in [("orders","Purchase orders"),("shipments","Shipments and receipts"),
             ("suppliers","Suppliers"),("inventory","Inventory balances"),("demand","Daily demand")]],value="orders",clearable=False)),
         html.Div(id="import-fields"),
-        dcc.Upload(html.Button("Choose CSV file", className="sp-btn sp-btn-outline"),id="import-upload",accept=".csv,text/csv"),
+        dcc.Upload(html.Button("Choose CSV or Excel file", className="sp-btn sp-btn-outline"),id="import-upload",accept=".csv,.xlsx,text/csv"),
         html.Div(id="import-preview",role="status"),dcc.Store(id="import-verified"),
         html.Button("Save imported records",id="import-save",disabled=True,n_clicks=0,className="sp-btn"),
         html.Div(id="import-result",role="status")],className="planner-panel")
@@ -78,11 +92,16 @@ def import_page(user):
 def decoded(contents):
     if len(contents)>2_700_000:
         raise ValueError("Choose a CSV smaller than 2 MB.")
-    return base64.b64decode(contents.split(",",1)[1],validate=True).decode("utf-8-sig")
+    from supplypulse.streaming.erp import from_upload
+    return from_upload(contents)
 
 
 def fingerprint(kind, contents):
     return hashlib.sha256((kind+contents).encode()).hexdigest()
+
+
+def stockpoint_detail(api, scope):
+    return stockpoint_rows(api(planning.url("/v1/overview/stockpoints", **scope)))
 
 
 def register(app,api):
@@ -90,7 +109,7 @@ def register(app,api):
     def stockpoints(clicks,scope):
         if not clicks or clicks % 2 == 0:
             return []
-        return stockpoint_rows(api(planning.url("/v1/overview/stockpoints",**scope)))
+        return stockpoint_detail(api, scope)
 
     @app.callback(Output("claim-message","children"),Output("alerts-refresh-trigger","data",allow_duplicate=True),
                   Input("claim-alert","n_clicks"),State("decision-case-id","data"),State("alert-pick","value"),
@@ -102,6 +121,20 @@ def register(app,api):
         if "_error" in data:
             return data["_error"],no_update
         return f"Alert #{aid} assigned to {data['owner']}.",(refresh or 0)+1
+
+    @app.callback(Output("claim-message","children",allow_duplicate=True),
+                  Output("alerts-refresh-trigger","data",allow_duplicate=True),
+                  Input("assign-planner","n_clicks"), State("case-planner","value"),
+                  State("assignment-original","data"), State("alert-pick","value"),
+                  State("alerts-refresh-trigger","data"), prevent_initial_call=True)
+    def assign(clicks, planner, original, selected, refresh):
+        if not clicks or not original or original["id"] != selected:
+            return no_update, no_update
+        if not planner:
+            return "Select a planner first.", no_update
+        result = api(f"/v1/alerts/{selected}/assign", "post",
+                     json={"planner": planner, "expected_owner": original["owner"]})
+        return result.get("_error") or f"Alert #{selected} assigned to {planner}.", (refresh or 0)+1
 
     @app.callback(Output("promise-results","children"),Output("promise-message","children"),
                   Input("promise-refresh","n_clicks"),Input("promise-save","n_clicks"),
@@ -128,21 +161,23 @@ def register(app,api):
         return html.P("Required columns: "+", ".join(names)+(". For a receipt, include actual_arrival and qty_received." if kind=="shipments" else "."))
 
     @app.callback(Output("import-preview","children"),Output("import-verified","data"),Output("import-save","disabled"),
-                  Input("import-kind","value"),Input("import-upload","contents"),State("import-upload","filename"))
-    def preview(kind,contents,name):
+                  Input("import-kind","value"),Input("import-upload","contents"),Input("import-day","data",allow_optional=True),
+                  Input("live-render","data",allow_optional=True),
+                  State("import-upload","filename"))
+    def preview(kind,contents,day,signal,name):
         if not contents:
-            return "Choose a UTF-8 CSV containing up to 5,000 rows.",None,True
+            return "Choose a UTF-8 CSV or Excel workbook containing up to 5,000 rows.",None,True
         try:
             body=dict(name=name,content=decoded(contents))
         except (ValueError,IndexError):
-            return "Choose a valid UTF-8 CSV smaller than 2 MB.",None,True
+            return "Choose a valid UTF-8 CSV or Excel workbook smaller than 2 MB.",None,True
         result=api(f"/v1/warehouse-files/{kind}/preview","post",json=body)
         if "_error" in result:
             return result["_error"],None,True
         rows=result["preview"]
         valid=result["status"]=="ready"
         errors=[html.Li(str(e)) for e in result["errors"]]
-        report=html.Div([html.P(f"{name} · {result['total']} input rows · {result['duplicates']} duplicate rows · {result['rejected']} rejected"),
+        report=html.Div([html.P(f"Preview for {day}") if day else None, html.P(f"{name} · {result['total']} input rows · {result['duplicates']} duplicate rows · {result['rejected']} rejected"),
                          html.Ul(errors) if errors else None,
                          planning.grid(list(rows[0]),[list(r.values()) for r in rows]) if rows else None])
         return report,fingerprint(kind,contents) if valid else None,not valid

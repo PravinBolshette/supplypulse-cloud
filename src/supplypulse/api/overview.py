@@ -5,8 +5,9 @@ from fastapi import HTTPException
 from sqlalchemy import text
 
 from supplypulse.risk.planning_context import component_context, stock_plan, supplier_context
-from supplypulse.risk.prescriptive import calculate_expected_loss
+from supplypulse.risk.prescriptive import calculate_expected_loss, delay_test
 from supplypulse.risk.receipts import outstanding_receipts
+from supplypulse.streaming.control import factory_mode
 
 # Keep missing daily scores distinct from the severity recorded at issuance.
 CURRENT_RISK_JOIN = """
@@ -27,7 +28,7 @@ def attach_current_metrics(conn, alerts, day, warehouse):
     if not alerts:
         return
     inventory = pd.read_sql(text("""
-        SELECT i.date,i.component_id,i.warehouse_id,i.on_hand,i.avg_daily_usage,
+        SELECT i.date,i.component_id,i.warehouse_id,i.on_hand,i.avg_daily_usage,i.safety_stock,
                c.unit_cost,c.criticality,r.score,r.level,r.p_stockout_14d,
                i.on_hand::float / NULLIF(i.avg_daily_usage,0) AS cover
         FROM dwh.fact_inventory_daily i
@@ -37,10 +38,13 @@ def attach_current_metrics(conn, alerts, day, warehouse):
         WHERE i.date=:day AND (CAST(:wh AS text) IS NULL OR i.warehouse_id=:wh)
     """), conn, params={"day": day, "wh": warehouse})
     points = {(r.component_id, r.warehouse_id): r for r in inventory.itertuples()}
-    receipts = outstanding_receipts(conn, day, warehouse_id=warehouse)
     suppliers = {}
     ids = [a["entity_id"] for a in alerts if a["entity_type"] == "supplier"]
+    # Include other suppliers' receipts for each affected part when estimating a supplier loss.
+    components = {a["entity_id"] for a in alerts if a["entity_type"] == "component"}
     if ids:
+        components.update(conn.scalars(text("""SELECT DISTINCT component_id FROM dwh.fact_orders
+            WHERE supplier_id=ANY(:ids) AND po_date<=:day"""), {"ids": ids, "day": day}))
         rows = conn.execute(text("""
             SELECT s.supplier_id,r.score,r.level,p.component_id,p.warehouse_id,p.days
             FROM dwh.dim_supplier s LEFT JOIN serving.risk_scores_supplier r
@@ -55,6 +59,7 @@ def attach_current_metrics(conn, alerts, day, warehouse):
         """), {"ids": ids, "day": day, "wh": warehouse})
         suppliers = {r.supplier_id: r for r in rows}
 
+    receipts = outstanding_receipts(conn, day, warehouse_id=warehouse, components=sorted(components))
     for alert in alerts:
         entity = alert["entity_id"]
         current = alert["current"] = {}
@@ -78,14 +83,17 @@ def attach_current_metrics(conn, alerts, day, warehouse):
                     or point.criticality not in ("A", "B", "C")):
                 continue
             plan = stock_plan(day, point.on_hand, point.avg_daily_usage, lots)
+            current.update(on_hand=point.on_hand, safety_stock=getattr(point, "safety_stock", None),
+                           delay_test=delay_test(plan, point.p_stockout_14d, point.unit_cost, point.criticality))
             loss = calculate_expected_loss(point.p_stockout_14d, plan.avg_daily_usage, plan.on_hand,
                                            point.unit_cost, point.criticality, plan=plan)
             current["expected_loss"] = loss["expected_loss_inr"]
 
 
 def demo_scope(query, snapshot):
-    """Describe only the known fixture registered by a successful restore on its operating date."""
-    if str(snapshot)[:10] != "2026-10-31":
+    """Distinguish the restored case from later dates in its isolated simulation."""
+    factory = factory_mode()
+    if not factory and str(snapshot)[:10] != "2026-10-31":
         return None
     receipt = query(
         """SELECT (SELECT count(DISTINCT component_id) FROM dwh.fact_inventory_daily
@@ -107,12 +115,15 @@ def demo_scope(query, snapshot):
                         WHERE available_date <= CAST(:day AS date)))
                   ) AS feeds(name, present) WHERE NOT present) AS excluded_feeds
            FROM dwh.erp_ingestion_registry WHERE entity_type='demo_snapshot' AND source_system='synthetic_demo_restore'
-             AND status='SUCCESS' AND batch_id=:day AND file_checksum=:checksum LIMIT 1""",
-        day="2026-10-31", checksum="e996976c86a5d5174c1b96758df570f8b0095bc5e460d1c6c0d52bc45615854b",
+             AND status='SUCCESS' AND batch_id='2026-10-31' AND file_checksum=:checksum LIMIT 1""",
+        day=str(snapshot)[:10], checksum="e996976c86a5d5174c1b96758df570f8b0095bc5e460d1c6c0d52bc45615854b",
     )
     if receipt.empty:
         return None
-    return {"components": int(receipt.iloc[0].components), "excluded_feeds": list(receipt.iloc[0].excluded_feeds)}
+    scope = {"components": int(receipt.iloc[0].components), "excluded_feeds": list(receipt.iloc[0].excluded_feeds)}
+    if factory:
+        scope["factory"] = True
+    return scope
 
 
 def overview_metrics(query, records, snapshot, warehouse):

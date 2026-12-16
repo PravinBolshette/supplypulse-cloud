@@ -63,7 +63,12 @@ def delivery_observations(eng, supplier_id=None):
                s.mode, s.route_chokepoints::text AS route_chokepoints,s.origin_port
           FROM dwh.fact_orders o JOIN dwh.fact_shipments s USING (order_id)
           LEFT JOIN reports r USING (shipment_id)
-          WHERE (cast(:sid as text) IS NULL OR o.supplier_id=:sid)"""), eng, params={"sid": supplier_id}, parse_dates=["po_date", "promised_date", "actual_arrival"])
+          WHERE (cast(:sid as text) IS NULL OR o.supplier_id=:sid)
+          UNION ALL
+          SELECT order_id,supplier_id,component_id,warehouse_id,po_date,promised_arrival,actual_arrival,
+                 delay_days,qty_ordered,qty_received,mode,route_chokepoints,origin_port
+          FROM dwh.supplemental_receipts
+          WHERE (cast(:sid as text) IS NULL OR supplier_id=:sid)"""), eng, params={"sid": supplier_id}, parse_dates=["po_date", "promised_date", "actual_arrival"])
 
 
 def load_inputs(eng) -> dict[str, pd.DataFrame]:
@@ -90,7 +95,8 @@ def load_inputs(eng) -> dict[str, pd.DataFrame]:
                 "FROM dwh.fact_weather_daily", parse_dates=["available_date"])
     d["link"] = q("SELECT entity_type, entity_id, weather_location_id FROM dwh.dim_location_link")
     d["port"] = q("SELECT a.port_or_chokepoint_id AS pid, a.available_date, a.pct_vs_baseline "
-                  "FROM dwh.fact_port_activity a WHERE a.pct_vs_baseline IS NOT NULL",
+                  "FROM dwh.fact_port_activity a WHERE a.pct_vs_baseline IS NOT NULL "
+                  "ORDER BY a.available_date, a.record_date",
                   parse_dates=["available_date"])
     d["pdim"] = q("SELECT port_or_chokepoint_id AS pid, name, kind, synthetic_port_name "
                   "FROM dwh.dim_port_chokepoint")
@@ -216,6 +222,18 @@ def delivery_metrics(ship, sids, D, open_o):
     return f
 
 
+def origin_port_ids(pdim):
+    """The compact directory stores PortWatch names without the synthetic aliases."""
+    from supplypulse.ingestion.portwatch_loader import PORT_MAP
+
+    mapping = {r.synthetic_port_name: r.pid for r in pdim.itertuples() if r.synthetic_port_name}
+    names = {r.name: r.pid for r in pdim.itertuples() if r.kind == "port"}
+    for alias, (label, _) in PORT_MAP.items():
+        if label in names:
+            mapping.setdefault(alias, names[label])
+    return mapping
+
+
 def build_supplier_features(d: dict, D: pd.DatetimeIndex, open_o: pd.DataFrame) -> pd.DataFrame:
     ship, sup = d["ship"], d["sup"]
     sids = sup.supplier_id.tolist()
@@ -246,7 +264,7 @@ def build_supplier_features(d: dict, D: pd.DatetimeIndex, open_o: pd.DataFrame) 
     port = _ffill_limit(port.reindex(D), FFILL_LIMIT, 0.0)
     pdim = d["pdim"]
     name2id = dict(zip(pdim.name, pdim.pid))
-    synth2id = {r.synthetic_port_name: r.pid for r in pdim.itertuples() if r.synthetic_port_name}
+    synth2id = origin_port_ids(pdim)
     origin_pid = {
         s: (synth2id.get(COUNTRIES[c][4]) if c in COUNTRIES else None)
         for s, c in zip(sup.supplier_id, sup.country_iso3)
@@ -370,6 +388,15 @@ def update_inventory_features(inv: pd.DataFrame) -> None:
     inv["cover_after_inbound"] = (inv.on_hand + inv.inbound_14d) / inv.avg_daily_usage
 
 
+def demand_statistics(dem, key):
+    """Populate the rolling demand inputs shared by batch and event scoring."""
+    dg = dem.groupby(key).demand_qty
+    dem["dem_mean_28d"] = dg.transform(lambda s: s.rolling(28, min_periods=7).mean())
+    dem["dem_std_28d"] = dg.transform(lambda s: s.rolling(28, min_periods=7).std())
+    dem["dem_mean_7d"] = dg.transform(lambda s: s.rolling(7, min_periods=3).mean())
+    dem["dem_growth"] = dem.dem_mean_7d / dem.dem_mean_28d.clip(lower=0.1)
+
+
 def build_stockpoint_features(d: dict, D: pd.DatetimeIndex, sup_feat: pd.DataFrame,
                               open_o: pd.DataFrame) -> pd.DataFrame:
     inv = d["inv"].sort_values(["warehouse_id", "component_id", "date"]).reset_index(drop=True)
@@ -403,11 +430,7 @@ def build_stockpoint_features(d: dict, D: pd.DatetimeIndex, sup_feat: pd.DataFra
     inv["lead_time_planned"] = inv["lead_time_planned"].fillna(contract_fallback).fillna(14.0).clip(lower=1.0)
 
     dem = d["dem"].sort_values(["warehouse_id", "component_id", "date"])
-    dg = dem.groupby(key).demand_qty
-    dem["dem_mean_28d"] = dg.transform(lambda s: s.rolling(28, min_periods=7).mean())
-    dem["dem_std_28d"] = dg.transform(lambda s: s.rolling(28, min_periods=7).std())
-    dem["dem_mean_7d"] = dg.transform(lambda s: s.rolling(7, min_periods=3).mean())
-    dem["dem_growth"] = dem.dem_mean_7d / dem.dem_mean_28d.clip(lower=0.1)
+    demand_statistics(dem, key)
     inv = inv.merge(dem[["date", "warehouse_id", "component_id", "dem_mean_28d", "dem_std_28d",
                          "dem_growth"]], on=["date", "warehouse_id", "component_id"], how="left")
 

@@ -4,9 +4,9 @@ from urllib.parse import urlencode
 import plotly.graph_objects as go
 from dash import dcc, html
 
-from supplypulse.dashboard.planning import fmt, pct
+from supplypulse.dashboard.planning import fmt, grid, pct
 from supplypulse.formatting import inr
-from supplypulse.risk.prescriptive import METHOD, NO_COSTED_OPTION
+from supplypulse.risk.prescriptive import METHOD, NO_COSTED_OPTION, TITLES
 
 HISTORICAL_ASSUMPTIONS = {
     "air_expedite": ("Transit reduced by 10–14 days", "Confirm carrier capacity and cutoff"),
@@ -18,16 +18,50 @@ HISTORICAL_ASSUMPTIONS = {
 
 def compare_actions(alert, can_approve):
     options = alert.get("prescriptive_action_options", [])
+    suffix = "|"+alert["estimate_id"] if alert.get("estimate_id") else ""
     if not options:
         return html.P(alert.get("options_unavailable_reason") or "No recorded estimates.")
     dated = any(o.get("estimation_method") == METHOD for o in options)
     day = str(alert.get("as_of_date") or alert.get("created_at") or "date unavailable")[:10]
     available = []
     rows = []
+    blocked = {}
+    current = alert.get("current") or {}
+    covered = (current.get("planning_context") or {}).get("units_at_risk") == 0
+    delay = current.get("delay_test")
+    guidance = []
+    catalog = alert.get("synthetic_quotes")
+    if catalog:
+        guidance.append(html.Details([
+            html.Summary(f"Synthetic quotations ({len(catalog)}) · training prices only"),
+            html.P("Cost equals the fixed fee plus the premium per unit moved. Only options that reduce "
+                   "a projected shortage and arrive in time can be proposed. Verify any overdue receipts first."),
+            grid(["Action", "Source", "Order", "Capacity", "Arrival", "Fixed fee", "Per unit", "Valid through"],
+                 [[TITLES[q["action_type"]], q["source_id"], q["order_id"] or "New supply",
+                   q["available_units"], str(q["revised_eta"]), f"₹{float(q['fixed_cost']):,.2f}",
+                   f"₹{float(q['unit_premium']):,.2f}", str(q["valid_until"])] for q in catalog]),
+        ]))
+    if alert.get("estimate_id") and covered:
+        guidance.append(html.P("No extra units needed on the current 14-day plan. "
+                               "The projected shortage costs ₹0 if deliveries arrive as planned. "
+                               "The risk score also considers uncertainty."))
+    if delay:
+        guidance.append(html.P(
+            f"Next delivery due {delay['next_eta']}. If all planned arrivals slip by 7 days, "
+            f"the 14-day shortage would be {delay['units']:g} units"
+            + (f" starting {delay['first_day']}." if delay.get("first_day") else ".")
+        ))
+        if delay.get("expected_loss") is not None:
+            guidance.append(html.P(f"Estimated impact if 7 days late · {inr(delay['expected_loss'])}. "
+                                   "This comparison holds the stockout probability fixed."))
     columns = ["Action", "Net benefit (INR)", "Cost (INR)", "Quantity and timing", "Feasibility"]
     for option in options:
         action = option["action_type"]
         state = option.get("feasibility", "historical")
+        if state == "unavailable" and alert.get("estimate_id"):
+            reason = option.get("description") or "Confirm price, quantity and delivery date."
+            blocked.setdefault(reason, []).append(option["title"])
+            continue
         if state != "unavailable" and option.get("estimated_cost") is not None and option.get("net_savings") is not None:
             available.append(option)
         historical_timing, owner_check = HISTORICAL_ASSUMPTIONS.get(action, ("ETA unrecorded", "Confirm operational inputs"))
@@ -53,7 +87,10 @@ def compare_actions(alert, can_approve):
             if dated and action == "accept_risk":
                 badge = title
                 title = "Monitor stock and verify receipts"
-                if badge == NO_COSTED_OPTION:
+                if covered and alert.get("estimate_id"):
+                    badge = "Monitor the delivery plan"
+                    check = "Confirm arrival dates and check for delays."
+                elif badge == NO_COSTED_OPTION:
                     check = "Confirm receipt dates and obtain quotes if additional supply is needed."
             else:
                 badge = "Monitor daily" if action == "accept_risk" else "Best estimated benefit · feasibility pending"
@@ -63,7 +100,7 @@ def compare_actions(alert, can_approve):
         probability = f'{option["p_after"]:.1%}' if option.get("p_after") is not None else "Unavailable"
         details = html.Details([
             html.Summary("Estimate details"),
-            html.P(f"Avoided loss {saving} · " + (f"ROI {roi:.1f}%" if roi is not None else "ROI unavailable")),
+            html.P(f"Avoided loss {saving} · " + (f"ROI {roi:.1f}%" if roi is not None else "No spend" if option.get("estimated_cost") == 0 else "ROI unavailable")),
             html.P(("Served 14d probability (fixed) " if dated else "Modeled 14-day probability ") + probability),
             html.P(option.get("description")),
         ])
@@ -73,17 +110,20 @@ def compare_actions(alert, can_approve):
         ]
         rows.append(html.Tr([html.Td(c, **{"data-label": name}) for name, c in zip(columns, cells)]))
     return html.Div([
+        *guidance,
+        html.Div([html.P(f"{', '.join(names)} — {reason}") for reason, names in blocked.items()],
+                 className="ops-note") if blocked else None,
         html.P(f"Historical illustration · {day}. These modeled amounts use the archived action assumptions."
                if not dated else "Every option uses the same served 14-day stockout probability. "
-               "Moving supply changes the projected shortage quantity and downtime. The quote gives the intervention cost."),
-        html.P("Net benefit is avoided expected loss less intervention cost. Confirm quantity, capacity, arrival and cost before execution."),
+               "Moving supply changes the projected shortage quantity and downtime. The quote gives the intervention cost.") if not blocked or len(rows) > 1 else None,
+        html.P("Net benefit is avoided expected loss less intervention cost. Confirm quantity, capacity, arrival and cost before execution.") if not blocked or len(rows) > 1 else None,
         html.Div(html.Table([html.Thead(html.Tr([html.Th(c) for c in columns])), html.Tbody(rows)],
                             className="sp-decision-table ops-action-comparison"), style={"overflowX": "auto"}),
         html.Div("Action for approval or rejection", className="planner-select-label") if can_approve else None,
         dcc.Dropdown(id={"type": "op-selected-action", "alert": alert["alert_id"]},
                      options=[{"label": "Monitor stock and verify receipts" if dated and o["action_type"] == "accept_risk"
-                               else o["title"], "value": o["action_type"]} for o in available],
-                     value=next((o["action_type"] for o in available if o["is_recommended"]), None) if can_approve else None,
+                               else o["title"], "value": o["action_type"]+suffix} for o in available],
+                     value=next((o["action_type"]+suffix for o in available if o["is_recommended"]), None) if can_approve else None,
                      clearable=False, disabled=not can_approve or not available, style={"display": "block" if can_approve else "none"}),
     ])
 
@@ -93,6 +133,7 @@ def drivers_figure(ev):
     fig = go.Figure()
     if drivers:
         labels = [r["text"].removeprefix("Model driver: ").split(" =")[0] for r in drivers]
+        labels = [label.replace("sm_financial_health", "supplier financial health").replace("_", " ") for label in labels]
         if all(r.get("raw_shap") is not None and r.get("explanation_scale") == "raw_margin_log_odds" for r in drivers):
             fig.add_bar(x=[r["raw_shap"] for r in drivers], y=labels, orientation="h",
                         marker_color="#2563eb", hovertext=[r["text"] for r in drivers])
@@ -106,7 +147,7 @@ def drivers_figure(ev):
                              yaxis={"automargin": True}, margin={"l": 12, "r": 12})
 
 
-def alert_header(alert, summary=None, can_simulate=False):
+def alert_header(alert, summary=None, can_simulate=False, *, show_decisions=True):
     component = alert.get("entity_type") == "component"
     plan = alert.get("planning_context") or {}
     order = alert.get("entity_type") == "order"
@@ -178,7 +219,10 @@ def alert_header(alert, summary=None, can_simulate=False):
             html.P(f'Risk score {fmt(current.get("score"), precision=1)} / 100'),
             html.P(f'14-day stockout probability {pct(current.get("p_stockout_14d"))} · '
                    f'Stock cover {fmt(current.get("cover"), " days", 1)}') if component else None,
-            html.P(f'Act by {deadline} · Units at risk {units:g}') if units is not None else html.P(f'Act by {deadline} · Units at risk unavailable'),
+            html.P(f"On hand {fmt(current['on_hand'])} units · Safety stock {fmt(current['safety_stock'])} units")
+            if component and current.get("safety_stock") is not None and current.get("on_hand") is not None else None,
+            html.P("No projected shortage over 14 days · 0 units at risk" if component and units == 0 else
+                   f"Act by {deadline} · Units at risk {units:g}" if units is not None else f"Act by {deadline} · Units at risk unavailable"),
             html.P("Purchase orders · " + (", ".join(ctx.get("order_ids") or []) or ("None outstanding" if ctx else "Unavailable"))),
             html.P(f'Current estimated impact {inr(impact) if impact is not None else "Unavailable"}'),
             html.Details([html.Summary("Original alert and evidence at issue"), *original]),
@@ -190,7 +234,8 @@ def alert_header(alert, summary=None, can_simulate=False):
         *body,
         html.Nav([
             html.A("Compare actions", href="#action-comparison"), html.A("Review evidence", href="#alert-evidence"),
-            html.A("Record a decision", href="#record-decision"), html.A("Decision history", href="#decision-history"),
+            html.A("Record a decision", href="#record-decision") if show_decisions else None,
+            html.A("Decision history", href="#decision-history") if show_decisions else None,
             dcc.Link("Inventory & demand", href="/app/inventory?" + query) if context.get("component_id") else None,
             dcc.Link("Open Scenario Lab", href="/app/scenarios?" + query) if can_simulate else None,
         ], className="planner-case-links", **{"aria-label": "Selected alert"}),
@@ -209,8 +254,8 @@ def counterfactual_details(cf):
             html.P(f'Model {s.get("model_version") or "unavailable"} · Feasibility {s.get("feasibility", "unverified")}'),
             html.P("Check " + ", ".join(s.get("constraints", []))),
         ]))
-    return html.Details([html.Summary("What-if estimates using the current scoring method"),
-                         html.P("Historical alert evidence is shown above. These estimates are computed when you open the alert."),
+    return html.Details([html.Summary("What-if scores using the data dates shown below"),
+                         html.P("Each test uses the data date shown beside its score. A historical score can differ from current risk. Testing an option does not change any order."),
                          html.Ul(scenarios)])
 
 

@@ -1,0 +1,254 @@
+\documentclass[conference]{IEEEtran}
+\usepackage[T1]{fontenc}
+\usepackage{tgtermes}
+\usepackage{amsmath,graphicx,url}
+\setlength{\tabcolsep}{4pt}
+\title{SupplyPulse: Receipt-Aware Early Warnings\\for Warehouse Stockouts}
+\newcommand{\vitauthor}[2]{%
+  \begin{tabular}{@{}c@{}}
+  \large #1\\
+  Dept. of Computer Science and Engineering\\
+  (Artificial Intelligence \& Machine Learning)\\
+  Vishwakarma Institute of Technology\\
+  Pune, India\\
+  #2@vit.edu
+  \end{tabular}}
+\author{\IEEEauthorblockA{%
+  \begin{tabular}{@{}c@{\hspace{2em}}c@{}}
+  \vitauthor{Prof. Vanita Babanne}{vanita.babanne} &
+  \vitauthor{Vishal Amrutkar}{vishal.amrutkar24}\\[7pt]
+  \vitauthor{Omkar Akhade}{omkar.akhade24} &
+  \vitauthor{Pradyumna Adhari}{pradyumna.adhari24}\\[7pt]
+  \vitauthor{Pravin Bolshette}{pravin.bolshtte24} &
+  \end{tabular}}}
+\begin{document}
+\maketitle
+\begin{abstract}
+A late purchase order matters to a warehouse when the remaining stock will run out before enough units arrive. A shipment-delay classifier alone cannot answer that question. SupplyPulse combines dated purchase-order balances, inventory and demand with calibrated risk models. A planner can inspect the evidence that opened a case, compare alternative receipt dates, and see how a posted delivery changes the current assessment. This paper evaluates the system at three levels: daily predictions, warning episodes, and orders selected for investigation. In a synthetic warehouse replay, 204 of 217 stockout episodes received advance warning, with a median of four days to act. Of 364 cases issued, 220 preceded a stockout. A separate order-level rule detected 17 of 20 missed quantity commitments and issued 26 warnings. Results were weaker upstream. Only one of 11 disruption starts received advance warning in an independent synthetic supplier history. On 15,169 later public e-commerce orders, a seller watchlist captured 29 late deliveries, compared with 45 for a historical late-rate baseline at the same seller budget. The evidence supports receipt-aware investigation at a warehouse and identifies specific limits on supplier-level prediction. Operational performance at an industrial site remains unmeasured.
+\end{abstract}
+\begin{IEEEkeywords}
+inventory risk, supply chain analytics, early warning, temporal evaluation, decision support
+\end{IEEEkeywords}
+
+\section{Introduction}
+An order can be late and still arrive before a factory needs the material. It can also arrive on its promised date with too few units to keep a line running. Consider an order for 148 units against which the receiving clerk has posted 131. A shipment attached to that order can correctly be marked delivered while 17 units remain open. Counting the whole order as incoming would inflate available supply. Hiding the delivered shipment would leave the buyer without an explanation for the balance. This example occurs in the synthetic records shipped with SupplyPulse.
+
+On which day will a particular warehouse lack a particular part, given what is known about outstanding deliveries? A useful answer identifies the warehouse, the component, the order balance, and how much notice the buyer has. It also changes when a receipt arrives. These requirements shape both the software and the choice of evaluation unit. A thousand daily predictions for a part need not represent a thousand distinct opportunities for intervention.
+
+Recent work has connected supply-delay forecasts to industrial purchasing records and documented the difficulty of comparing models trained with different information available at decision time \cite{muller,barros,saini}. SupplyPulse links receipt accounting and short-horizon scores to the alert a buyer receives. First, how well do models rank stockpoints that could run short while their inventory is still above the safety threshold? Second, when repeated scores become cases, how many cases give useful notice and how much work do they create? Third, which conclusions survive a change from simulated warehouse operations to observed customer deliveries?
+
+We generated operational histories and used public datasets for separate delivery checks. We analyze archived results from SupplyPulse \cite{artifact} and extend the public seller comparison with paired resampling and a review-budget experiment.
+
+\section{Related Work}
+Müller \emph{et al.} review methods for predicting delivery delays and identify practical questions that remain after classifier development \cite{muller}. Barros \emph{et al.} study supply-delay risk at an automotive electronics manufacturer \cite{barros}. Access to the manufacturer's purchasing history gives that study an empirical connection to a particular business. Here the absence of company records changes what can be tested. Replaying generated receipts makes accounting errors observable, while claims about a purchaser's workload require an independent site and its actual operating hours.
+
+Gabellini \emph{et al.} compare probabilistic forecasts of supplier punctuality in an automotive case using interval coverage and sharpness \cite{gabellini}. A buyer deciding between two expedites needs both a credible probability and an estimate of the consequence. We evaluate probability calibration separately from the composite score used to prioritize work. Two cases can have the same probability of stockout but different shortage quantities, unit values and recovery times. Equally, two calibrated models can produce different numbers of investigations after applying a persistence rule.
+
+Saini \emph{et al.} show that fields recorded after the outcome can substantially inflate measured performance on DataCo \cite{saini}. Their task concerns dispatch delay at order time. In our shipment experiment, the information set advances with the shipment: the carrier handover becomes available, the promised date approaches, and eventually the material arrives. A repeat observation near the due date is a different forecasting situation from a prediction at dispatch. We therefore examine a fixed day after dispatch as well as repeated observations. Wang \emph{et al.} compare attention-weighted freight features with gradient boosting and report similar discrimination for the two approaches \cite{wang}. Our external-feature comparison asks a related question at a different unit: how much does weather or port context add once the warehouse already knows its stock and supplier history?
+
+We use precision--recall measures for rare outcomes \cite{saito} and count distinct warnings to measure the workload that follows from repeated predictions.
+
+\section{Records, Timing and Receipt Accounting}
+\subsection{Unit of observation}
+A stockpoint is one component in one warehouse. A daily record carries on-hand units, safety stock and observed usage. Supplier records identify the source of supply. A purchase order attaches a promised quantity and date to a component and destination. Shipments describe dispatch and arrival, and posted receipts give the quantity that actually entered stock. The same component may have enough stock in one warehouse and face a shortage in another. Combining the two before scoring can hide the location where the buyer needs to act.
+
+The interactive snapshot for October 31, 2026 contains 59 components, 64 stockpoints and 61 suppliers. The historical rebuild spans 264,065 stockpoint and 52,920 supplier feature rows, with 489 stockpoints on the final day. Performance estimates use the historical cohorts.
+
+\subsection{Reconstructing the available balance}
+For an order with quantity $Q$, let $R_t$ denote its known cumulative receipts by the end of operating day $t$. The remaining balance is
+\begin{equation}
+ B_t=\max(0,Q-R_t).
+\end{equation}
+The evaluator selects the latest eligible source revision and reconciles dated receipts with the reported cumulative quantity. A single purchase-order balance can span several shipment lots. Each unit must appear at most once in the incoming plan. If a 100-unit order has two lots of 40 and 60, receiving the first lot leaves at most 60 incoming. Adding the quantities of both historical lots to the remaining order balance would count the same supply twice. A recorded arrival without reliable quantity leaves an unresolved balance until an authoritative quantity becomes available.
+
+A promised date, an estimated arrival and a receipt date play different roles. The promise tells a buyer when supply was due. The estimate supplies a planning date when usable. A receipt establishes physical availability. An overdue order without a revised estimate remains visible to the buyer. Treating it as available tomorrow would remove a shortage by assumption. The scenario view consequently identifies quantities for which it cannot place a receipt on the calendar. The dashboard can still show those units as commercially outstanding.
+
+\subsection{Public and generated observations}
+The project generates enterprise resource planning (ERP) histories when site records are unavailable. A generated history can contain daily demand, receipts, partial fills and injected disruptions together. This permits a comparison between a warning and a later event with a known start. Repeating the experiment with another seed changes the realized history, although it retains the generator's assumptions about behavior. An independent seed offers a test of policy selection inside that environment.
+
+Public Olist orders provide a different check \cite{olist}. They contain the customer's promised and observed delivery dates. They do not identify the day an industrial warehouse exhausted a component. DataCo supports a second delivery benchmark \cite{dataco}. External feeds, including IMF PortWatch, can supply dated context for a route \cite{portwatch}. A fall in traffic at a chokepoint gives a buyer a reason to inspect a shipment. Attributing a particular missing receipt to that fall would require evidence linking the shipment, route and delay. The interface therefore exposes the observation date and source when available.
+
+\section{From a Forecast to an Investigation}
+\subsection{Prediction targets and rule signals}
+The stockpoint target equals one if on-hand inventory reaches zero on any of the next 14 days. The supplier target requires at least two arrivals during the forward window and a severe-delay share of at least 40\%, where a severe delay is ten or more days. The shipment target is arrival at least three days after its promised date. These are three supervision problems. A highly reliable supplier can still serve a stockpoint that is short because demand rose unexpectedly. A late shipment need not cause a stockout where the warehouse carries a large buffer.
+
+Let $p$ be the served stockout probability. Four bounded rule terms measure the inventory buffer, days of cover relative to replenishment time, overdue orders and supplier performance. With terms $r_i$ in that order, the documented stockpoint configuration uses
+\begin{align}
+ r &= 0.35r_1+0.25r_2+0.20r_3+0.20r_4,\\
+ S &=100\{0.5\min(1,p/0.5)+0.5r\}.
+\end{align}
+Stock cover relates usable units to the daily usage rate. The overdue term saturates at 14 days. The supplier term uses changes in lead time and late-delivery share. Scaling $p$ before blending gives a score on a 0--100 priority scale. For example, if $p=0.25$ and $r=0.70$, the composite is 60. A buyer reading 60 as a 60\% probability would substantially overstate the model estimate. The interface can display both numbers and their dates.
+
+Supplier scores combine reliability, lead time, stock exposure, concentration and contextual signals with a supplier-delay probability. The documented blend assigns 70\% to the rule score and 30\% to the scaled probability. Features with little variation across operating days may have limited power to distinguish an imminent disruption. A single-source relationship illustrates the distinction. It can make a late delivery costly even when it provides little evidence that the supplier will be late tomorrow. Dependency analysis remains relevant to the consequences of a warning.
+
+\subsection{Issuing and maintaining a case}
+A stockpoint moves into the high band at 50 and into the critical band at 75. The configured warehouse raise threshold in the planner view is 65, with corroboration and calendar-day persistence. A missing day interrupts a pending streak. This design avoids stitching together two high readings across an unobserved interval. Once a case opens, the system keeps its identity, dated evidence and owner. Its current score can fall as the underlying warehouse position improves.
+
+An observation in the Chicago snapshot illustrates the distinction. Packaging component C167 at W04 scored 60.4. It belongs on the list of high-risk stockpoints, while that day's score is below the threshold for opening a new warehouse alert. An operator seeing one stockpoint at risk and zero actionable alerts can trace the two counts to different records. Closing a case changes a workflow state. A delivery changes the inventory position. Treating a planner's click as a receipt would create stock for which there is no receiving record.
+
+\subsection{Delivery feedback and scenario comparison}
+A buyer can record a physical receipt against an open order and shipment. The application updates the order balance and warehouse inventory and schedules receipt-dependent scoring. The refresh processes affected current records while preserving earlier case evidence. A retry must preserve the receipt quantity already posted. The planner sees the assessment that originally justified an alert alongside the current assessment. This distinction matters on days when a buyer has received enough units to reduce urgency but still needs a revised arrival date for the rest.
+
+For scenario analysis, let $I_{h-1}$ be the inventory carried into day $h$, $a_h$ its dated arrivals, and $d_h$ its demand. A simplified daily accounting of unserved units $u_h$ and closing inventory is
+\begin{align}
+ u_h &= \max(0,d_h-I_{h-1}-a_h),\\
+ I_h &= \max(0,I_{h-1}+a_h-d_h).
+\end{align}
+The calculation illustrates why a total over the horizon can conceal a shortage on an intermediate day. The planner changes the timing or quantity of a proposed intervention and compares the resulting shortage path on the same demand assumptions. An expedited lot must be moved from its previous date so that it cannot arrive twice.
+
+\begin{figure}[t]
+\centering\includegraphics[width=\columnwidth]{receipt.pdf}
+\caption{Illustrative shortage paths for the same 100-unit receipt on day 2, 6 or 11. Stock starts at 16 units. Demand is ten units daily. Arrivals precede consumption and unmet demand is lost.}\label{fig:receipt}
+\end{figure}
+Fig.~\ref{fig:receipt} applies (4) and (5) to a controlled example. All three alternatives offer 116 units against 140 units of demand. A balance calculated only at the end of the horizon suggests a gap of 24 units in every case. The daily calculation gives 24, 34 and 84 unserved units, respectively. With the day-11 delivery, 60 units remain unused at the end. They arrived too late to satisfy demand lost earlier. A site that accepts backorders would require a different accounting of delayed service.
+
+The overview values 14 days of demand at high-risk stockpoints. A component alert's modeled loss instead uses the served probability and a conditional cost based on shortage units, margin assumptions and a capped line-stop allowance. A supplier exposure is a separate aggregation. Adding these figures across alert types could count overlapping risks. The project has no confirmed quotes or realized savings from an industrial intervention. Scenario costs therefore describe what follows from particular assumptions about an order, arrival date and usable units.
+
+\section{Evaluation Design}
+\subsection{Time splits, comparison models and uncertainty}
+The stockout evaluation uses chronological training, validation and test periods with a 14-day separation to protect the forward target. Comparisons include a statistical stockout estimate, calibrated logistic regression, and boosted trees. Hyperparameters for the boosted model were selected on validation precision--recall area. The selected configuration used depth four, learning rate 0.06, minimum child weight eight and an $L_2$ penalty of five. The early-warning cohort excludes observations already below safety stock at scoring time. This restriction retains the difficult cases in which there is still stock to protect.
+
+The benchmark reports area under the receiver operating characteristic (ROC) and precision--recall (PR) curves, precision among the highest-scoring 5\%, and probability error. The Brier score averages $(p-y)^2$ over observations. Lower values indicate smaller squared probability errors. A five-bin reliability summary compares average predicted probability with observed frequency. A model can rank the same cases first after calibration while changing its estimate of how frequently those cases reach zero inventory. That change matters if an expected-loss estimate uses the probability directly.
+
+Five rolling origins test whether the ranking depends heavily on a single test period. The analysis also compares grouped feature sets across five component resamples, each retaining 85\% of components. Variation over those resamples measures sensitivity to which components were included. It does not measure uncertainty about transport conditions in another country or about a new inventory policy. In the stockpoint benchmark, uncertainty intervals are obtained by resampling components as clusters. The repeated measurements of one component thus stay together during resampling.
+
+\subsection{Warning episodes and buyer workload}
+A useful warehouse warning must precede a stockout episode at the relevant stockpoint. Several warnings can relate to the same later episode. We therefore report the number of advance cases divided by issued cases and, separately, the number of distinct episodes warned divided by all eligible episodes. The order experiment uses a different criterion. It freezes the quantity needed at a particular milestone, then checks whether that quantity arrived by the predicted deadline. One purchase order counts once in event recall, while each issued case counts toward investigation workload.
+
+The order replay scored 47 consecutive simulated operating days at W01, from September 1 through October 17, 2027. The generated receipt ledger extends through October 31, providing 14 days of follow-up for the final decision. There were 52 orders with an identifiable requirement, 377 daily observations and 67 posted receipts totaling 24,876 units. Eight receipts were partial. Predictions operated in shadow mode and produced no outgoing notifications. Reconciliation against the generated source checks that the evaluation reads the intended receipt quantities. It does not establish that a real purchasing system will record receipt dates with the same accuracy.
+
+The supplier experiment asks a more demanding question than recognizing an ongoing disruption. Credit requires an episode that begins two to 14 days before the labeled onset. Alerts on the onset date receive no advance credit. The operating policy raises and clears at 48 and 34. A candidate selected from 42 settings raises and clears at 64 and 54. Both use three days of persistence, two corroborating signals and a ten-day cooldown. The later chronological test period had no new labeled starts. Recall is undefined there; using zero would wrongly penalize a detector for missing an event that never occurred. The independent seed-731 replay supplies 11 starts and 7,272 scored supplier-days.
+
+\subsection{A fixed-budget test on observed deliveries}
+For the public test we reproduced the project's frozen seller ranking from the Olist orders and items files. Eligibility required at least five distinct single-seller orders with a known delivery before April 1, 2018. This yielded 1,161 sellers and 57,861 historical deliveries. Both methods selected 117 sellers, rounding the 10\% investigation budget up and breaking ties by seller identifier. One ranking used a weighted score combining reliability (55\%) and delay trend (45\%); the other ranked historical late-delivery share alone. Both lists were fixed before measuring any later order.
+
+The test covers purchases from April through June with valid outcomes before October 1. Of 19,979 purchases, 377 lacked attribution to one seller, 4,208 fell outside the frozen seller cohort, and 225 lacked usable follow-up. The resulting 15,169 orders belonged to 797 sellers. A delivery on the promised calendar day counted as on time. Treating every line item as an independent shipment would give more weight to multi-item orders that share one observed arrival. The evaluator deduplicates those purchases.
+
+We extend the archived comparison with a paired resampling analysis. For each of the 797 observed sellers we sum two counts: the late orders captured by the composite rule minus those captured by the baseline, and all late orders. Each of 10,000 replications samples 797 sellers with replacement, carrying the two counts together. Their summed ratio gives the change in recall for that replication. We report the 2.5th and 97.5th percentiles using NumPy's default random generator with seed 42 and seller identifiers sorted before sampling. This interval is conditional on the trained lists and the observed quarter. Reranking the entire historical population in every replication would answer a different question.
+
+\section{Results}
+\subsection{Ranking before a shortage becomes apparent}
+Table~\ref{tab:stock} compares the full synthetic stockpoint holdout with the early-warning subset. The full cohort contains 39,609 rows with 11.1\% stockout prevalence. When attention is restricted to the 34,113 rows still at or above safety stock, prevalence falls to 4.0\%. The calibrated tree model retains a ROC area of 0.943, while its PR area falls to 0.352. These values can coexist. Most positive observations still outrank most negatives, but a buyer sorting by score encounters many negative cases because positives are relatively scarce. The precision of 0.385 at the highest 5\% is useful context for how much investigation a score-only policy would entail.
+
+\begin{table}[t]\caption{Stockout prediction on synthetic holdouts. P@5 is precision among the highest-scoring 5\%.}\label{tab:stock}\centering
+\begin{tabular}{lrrrr}\hline
+Cohort and method & ROC & PR & P@5 & Brier\\\hline
+Full, statistical & .612 & .247 & .394 & .105\\
+Full, logistic calibrated & .953 & .710 & .797 & .053\\
+Full, trees calibrated & .953 & .705 & .826 & .052\\\hline
+Early, statistical & .613 & .182 & .229 & .039\\
+Early, logistic calibrated & .940 & .380 & .372 & .030\\
+Early, trees calibrated & .943 & .352 & .385 & .030\\
+Early, trees uncalibrated & .943 & .364 & .385 & .036\\\hline
+\end{tabular}\end{table}
+
+The comparison offers little basis for declaring one trained model uniformly superior. On the early subset, calibrated logistic regression has the higher PR area, while the tree concentrates slightly more positives in the top 5\%. Calibrating the tree changes the reported Brier score from 0.036 to 0.030 and expected calibration error from 0.051 to 0.003. The top-5\% precision remains 0.385. In the full holdout the calibrated tree's lowest probability bin contains 31,752 observations, with mean prediction 0.019 and observed rate 0.018. The smaller 0.2--0.4 bin contains 4,344 observations and has mean prediction 0.289 against an observed rate of 0.311. An overall calibration statistic can obscure this local discrepancy.
+
+Across five expanding training windows, ROC area ranged from 0.946 to 0.965 and PR area from 0.625 to 0.728. Test stockout rates ranged from 6.5\% to 12.3\%. Rotating the window preserves fairly similar ranking performance within the generated history. The component-clustered full-cohort PR interval was 0.663--0.738. A narrower window or a different mix of parts can therefore change the measured gain over a simpler method.
+
+\subsection{How much do supplier and external signals add?}
+In the component-resampling comparison, mean early-warning PR area was 0.3552 using inventory features alone, 0.3695 after adding supplier behavior and 0.3718 after adding external features. The last step added 0.0023 on average, with a standard deviation of 0.0052 for the paired change. On all rows the same step reduced PR area by 0.0024 on average. These are small and direction-dependent changes in this experiment. They support making port and weather observations available for investigation while qualifying any claim that these sources drive prediction accuracy.
+
+An operational reason for modest gains is that some external events may already be reflected in overdue orders and declining stock cover. The experiment did not measure mediation. Another possibility is that the synthetic generator understates the influence of particular routes. A decisive test would fix the prediction timestamp, identify actual orders traversing each route and verify when the external observation first became available. An event's occurrence date and its publication date can be several days apart.
+
+\subsection{Daily scores, alerts and investigations}
+Table~\ref{tab:episodes} reports the separate warning cohorts. In the warehouse replay, 220 of 364 issued cases (60.4\%) preceded stockout, 13 arrived late, and 131 were false alerts. Counting distinct stockout episodes gives 204 of 217 warned (94.0\%). The median advance among detected episodes was four days. The difference between 220 advance cases and 204 episodes is important for staffing: repeat investigations consume time even if each refers to a real event. An earlier component-grouped benchmark yielded 192 of 227 episodes detected. The regrouping and reconstruction changed the cohort; subtracting the two percentages would not isolate an algorithm improvement.
+
+\begin{table}[t]\caption{Advance warnings by unit of evaluation. All four rows use simulated histories.}\label{tab:episodes}\centering
+\begin{tabular}{lrrr}\hline
+Policy & Useful/issued & Warned/events & Lead$^{a}$\\\hline
+Warehouse stockpoint & 220/364 & 204/217 & 4 d\\
+W01 purchase order & 17/26 & 17/20 & 6 d\\
+Supplier, serving & 1/9 & 1/11 & 13 d\\
+Supplier, candidate & 0/2 & 0/11 & ---\\\hline
+\multicolumn{4}{l}{$^{a}$Median among warned events only.}\\
+\end{tabular}\end{table}
+
+The purchase-order rule caught 17 of 20 missed commitments. Of the 26 investigations, nine failed the usefulness criterion and three actual shortfalls received no advance warning. A single buyer would have seen $26/(47/7)=3.87$ new cases per week under this replay. The six-day median applies to the 17 captured events; it offers no reassurance for the three missed orders. One documented case identified an unmet need for 20 units on September 15. The September 8 warning proposed action by September 14. Comparing the predicted quantity with the frozen requirement allows that warning to be checked later even if the order's promise changes.
+
+The supplier picture was markedly weaker. The serving policy issued nine warning episodes on the independent history and detected one event 13 days ahead. The tighter candidate cut workload to two episodes and detected none. Neither reached the proposed engineering targets of 25\% useful warnings and 50\% of starts warned. On a separate benchmark the calibrated supplier classifier achieved PR area 0.648 on 4,170 supplier-days. Its target was an elevated share of severely late arrivals, a different outcome from the onset of a labeled supply disruption. A system can score well on the former and still fail to give a buyer meaningful notice of the latter.
+
+\subsection{Shipment timing and demand uncertainty}
+The shipment benchmark contains 20,751 in-transit snapshots of 1,755 test shipments. A delayed shipment stays observable longer and can contribute more snapshots. Thus 63.2\% of all evaluated snapshots had a late outcome, compared with 48.1\% of unique completed test shipments. Reporting only the former rate would exaggerate how common late shipments were from the perspective of a buyer following one new dispatch.
+
+For logistic regression, PR area was 0.880 on all in-transit snapshots and 0.753 on 17,006 pre-due snapshots. The pre-due carrier-history baseline attained 0.596. At a fixed landmark two days after dispatch, the logistic model attained 0.774 on 1,753 shipments; the baseline attained 0.585. These cohorts support a narrower claim about ranking shipments whose arrival is still uncertain. The public Olist benchmark shows a similar dependence on available information: calibrated boosted trees achieved PR area 0.059 at order placement and 0.328 at carrier handover on 14,471 test orders with 4.3\% late outcomes. The later prediction may be more informative while leaving less time to intervene.
+
+Demand forecasting adds a second source of uncertainty. In the archived 30-day forecast across 267 components, the served method used intermittent-demand smoothing for sparse series and combined Prophet with a seasonal forecast for dense series. Weighted absolute percentage error (WAPE), the sum of absolute errors divided by total observed demand, was 17.8\%. Repeating the seasonal pattern yielded 18.2\%. A shadow gradient-boosting model achieved 17.0\%. The served 80\% interval covered 79.0\% of observations, versus 70.8\% for the shadow model. A method selected solely on WAPE would trade some interval coverage for a smaller point error.
+
+The archived replenishment simulation also provides a check on the interpretation of forecast accuracy. With a fixed two-day lead time and an order-up-to policy, the served ensemble had a simulated total cost of INR~631,922 and the seasonal baseline INR~607,876. The ensemble's smaller aggregate error did not yield the lower cost in this comparison. Shortage and holding penalties, timing and component mix enter the policy cost. Neither value represents a payment or saving observed at an operating warehouse.
+
+\subsection{The seller watchlists on public orders}
+Table~\ref{tab:olist} gives the prospective Olist comparison reconstructed from the public files. The two watchlists coincided on just 48 of 117 places. At equal seller workload, the composite rule exposed the buyer to 579 later observed orders, whereas the baseline covered 906. Both methods had roughly 5\% late orders among those flagged, against 4.27\% in the full follow-up. Their differing coverage helps explain why similar precision yielded different numbers of late orders detected.
+
+\begin{table}[t]\caption{Observed Olist deliveries after the watchlists were frozen. Counts refer to the same 15,169 later orders.}\label{tab:olist}\centering
+\begin{tabular}{lrr}\hline
+Measure & Composite & Historical rate\\\hline
+Sellers selected & 117 & 117\\
+Selected with later observed orders & 60 & 75\\
+Observed orders of selected sellers & 579 & 906\\
+Late orders captured (of 647) & 29 & 45\\
+Precision (\%) & 5.01 & 4.97\\
+Recall (\%) & 4.48 & 6.96\\
+Average precision & .0483 & .0485\\\hline
+\end{tabular}\end{table}
+
+Of the late orders, seven were captured by both lists, 22 only by the composite and 38 only by historical rate. Both missed the remaining 580. The observed recall difference was $-2.47$ percentage points for the composite relative to historical rate. The paired seller-cluster bootstrap interval was $[-7.98,3.62]$ percentage points. It spans zero, so this quarter does not establish a reliable advantage in either direction. What it does establish is the limited coverage of both fixed watchlists. Even their union captured only 67 of 647 late orders.
+\begin{figure}[t]
+\centering\includegraphics[width=\columnwidth]{budget.pdf}
+\caption{Fraction of 647 late Olist deliveries captured at seven seller review budgets. The rankings use only history available at the April cutoff. Lines connect the evaluated budgets.}\label{fig:budget}
+\end{figure}
+
+\subsection{Sensitivity to the size of the watchlist}
+An exploratory sweep varied the review budget from 1\% to 30\% of eligible sellers while holding the historical scores and outcome quarter fixed (Fig.~\ref{fig:budget}). At 5\%, each list contained 59 sellers. The historical rate captured 24 late orders and the composite captured nine. At 20\%, the corresponding counts were 92 and 44. At 30\%, the baseline captured 253 of 647 late orders, compared with 86 for the composite. All seven budgets favored the baseline on this outcome. They are nested selections from one test period and therefore provide dependent observations.
+
+The larger gap at 30\% has an operational explanation in the data. The 349 sellers selected by the baseline accounted for 5,013 evaluated orders. The same number selected by the composite accounted for 1,737. The late shares were similar at 5.05\% and 4.95\%. A buyer who reviews each seller once might value the extra coverage. A buyer who must inspect every associated order faces almost three times as much work. A future comparison could fix expected order volume using only past purchases and report both seller contacts and order inspections. Selecting a cutoff using realized quarterly volume would introduce information unavailable on April 1.
+
+\section{Discussion}
+\subsection{What a buyer can act on}
+The strongest results concern decisions close to the warehouse ledger. A planner can inspect the component, destination, known balance and date at which demand will exceed scheduled supply. When a receipt is posted, those quantities can be reconciled. An early supplier warning presents a harder attribution problem. Several suppliers may use the same shipping lane, and a single breakdown can affect several orders on different dates. The independent event replay gives little support for escalating broad supplier alarms automatically. It does support leaving supplier history visible as evidence when a buyer investigates an order.
+
+There is also a practical difference between identifying a shortage and selecting a response. Suppose two offers deliver the same quantity within the planning horizon. A delivery just before stock exhausts can prevent the first shortage. A delivery after that date can reduce later unmet demand while leaving the initial loss untouched. A comparison based only on total inbound units assigns the offers the same value. A dated scenario can distinguish them, provided that the quantities are available, the quoted dates are attainable, and the shortage assumption reflects the site's treatment of backorders. The purchasing team would need to confirm all three before acting on a simulated saving.
+
+The feedback path introduces a further evaluation problem. If a planner acts successfully, a warning may be followed by adequate stock. Marking every such alert as false would penalize successful interventions. The shadow order study avoids this ambiguity because it generated no notifications or planner actions. A live evaluation would need action timestamps, accepted quantities and revised promises alongside outcomes. It would also need a credible comparison group or an appropriate staggered rollout to estimate prevented losses.
+
+\subsection{Continuous operation and model selection}
+A planner may record a partial receipt while another user is investigating the same shortage. In the continuous workspace, Kafka carries simulated operating-day events to a Python consumer. PostgreSQL commits each event identifier with its inventory changes and derived scores. The consumer acknowledges processing after commit. If the same day arrives again, the stored identifier prevents a second inventory movement. FastAPI serves the committed records to Dash. A background job recalculates affected scores after a planner posts a receipt. The original alert retains the evidence available when it opened.
+
+The factory compares logistic regression candidates with both the packaged and the currently active predictors for stockouts, supplier disruption and shipment delay. For binary outcomes $y_i$ and estimated probabilities $p_i$, the Brier score is $n^{-1}\sum_i(p_i-y_i)^2$. A candidate must reduce this error by at least 0.001 relative to both alternatives. The comparison requires at least 500 training rows, 50 evaluation rows and ten examples of each outcome in the evaluation set. The delay tasks also require ten of each in training. A successful change takes effect on the next operating day. When the candidate fails and the packaged model beats the active one by the same margin, the system restores the packaged model.
+
+\subsection{Operational checks}
+We tested the continuous implementation based on revision \texttt{d249629} separately from the warning benchmarks. Across 125 simulated days we reconciled 8,000 stockpoint balances and scores. In a separate outage exercise, the consumer applied a queued day once after a database restart. A local load test recorded 2,560 requests from 64 concurrent clients, with no failed requests and a 95th percentile response time of 1.72~s. Chrome checks covered 44 permitted combinations of user role and page. We also verified that a second import of unchanged public data added no records. The archive covered 90 days at 70 weather locations and 16 maritime sites. A record's observation date and its first retrieval date remain distinct. These short tests measure behavior on one machine and do not establish sustained availability.
+
+The supplier comparison retained the packaged model because none of 701 recent examples had a severe disruption. To exercise the selection rule, we generated 260 days of arrivals for 61 synthetic suppliers with persistent periods of increased delay (seed 37). We held non-delivery features constant. The probability of a severe delay on a receipt was 0.69 during a stressed period and 0.04 otherwise. Features used completed arrivals through each scoring day. Labels used the following 14 days. Training ended on 2 June 2025. On 831 supplier-days from 17 to 30 June, 241 met the disruption definition. Brier error fell from 0.255 to 0.184. On 2,995 later supplier-days beginning 16 July, the packaged and selected models scored 0.213 and 0.158, respectively. We verified next-day activation and a forced return to the packaged predictor within a transaction that we then discarded. The overlapping windows and imposed delay persistence limit this comparison to a functional test.
+
+\subsection{Reproducibility}
+
+The public artifact at revision \texttt{d500107} includes the model comparison report, separate supplier and purchase-order replay reports, a public seller evaluation and instructions for reconstructing inputs \cite{artifact}. The order study uses seed 9137, 15 suppliers, 40 components and three warehouses across nine simulated months, evaluating W01. The supplier replay uses a separate history with 24 suppliers, 70 components and four warehouses. Both disable operational external feeds for these independent runs. Training and evaluating from a clean database avoids contaminating frozen records with later planner actions. We reproduced the public seller aggregates from the raw order and item files and checked the source digests against the archived report. The other benchmark values are from the recorded evaluations.
+
+\subsection{Threats to validity}
+Generated ERP histories provide complete linked records, a property many plants lack. If the generator makes falling inventory and future stockouts strongly related, a trained classifier can learn that relationship reliably without handling real substitutions, warehouse transfers, returns or irregular postings. Clustered intervals address correlated observations within the chosen dataset. They cannot quantify the gap between the generator and an industrial site. The same qualification applies to financial assumptions about line stoppage and to forecast intervals estimated from one demand process.
+
+The public test addresses a genuine delivery outcome but covers a different business process. A parcel can arrive late because of the seller, the carrier or the last mile. Orders without a uniquely attributable seller or adequate follow-up are excluded, and many shortlisted sellers had no later evaluable orders. This may change which sellers appear effective to monitor. The bootstrap holds the historical rankings fixed and samples only observed future sellers. It therefore omits uncertainty about seller eligibility, policy tuning and quarter-to-quarter demand shifts.
+
+Finally, the study includes no observation of investigation time or decision quality from practicing buyers. A rate of 3.87 new warnings per week measures arrivals to a work queue. It cannot tell a manager whether those cases require twenty minutes or two days to resolve. A prospective pilot could begin with one warehouse, reconcile partial receipts with its receiving register, and freeze the threshold, follow-up period and alert budget before scoring. Recording investigation time, missed shortages and buyer actions would then reveal whether the warning arrives early enough to change an actual purchase.
+
+\section{Conclusion}
+SupplyPulse connects warehouse risk scores to purchase-order balances that a planner can inspect and update. On generated operations, warehouse warnings preceded 204 of 217 stockout episodes, while a separate order-level rule gave useful notice for 17 of 20 quantity shortfalls. The supplier replay warned of only one of 11 disruptions in advance. In observed e-commerce deliveries, the composite seller ranking captured fewer late orders than historical late rate at the same seller budget, with appreciable uncertainty about the difference. These results favor evaluating a warning at the level where an intervention can be recorded: a component, a destination, a quantity and a deadline. Evidence from a prospective warehouse deployment is still needed to estimate the operational value of acting on it.
+
+\newpage
+\section*{Acknowledgment}
+The authors thank Vishwakarma Institute of Technology, Pune, and its Department of Computer Science and Engineering (Artificial Intelligence \& Machine Learning) for the opportunity to develop and evaluate SupplyPulse as part of their academic work.
+
+\begin{thebibliography}{10}
+\bibitem{muller} N. Müller, P. Burggräf, F. Steinberg, C. R. Sauer, and M. Schütz, ``An analytical review of predictive methods for delivery delays in supply chains,'' \emph{Supply Chain Analytics}, vol. 11, Art. no. 100130, 2025, doi: 10.1016/j.sca.2025.100130.
+\bibitem{barros} J. Barros \emph{et al.}, ``A machine learning-based framework for predicting supply delay risk using big data technology,'' \emph{Int. J. Data Sci. Anal.}, vol. 21, Art. no. 71, 2026, doi: 10.1007/s41060-025-00969-8.
+\bibitem{saini} D. Saini, H. Singh, and B. Agarwal, ``Interpretable and leakage-aware prediction of shipment delays in global supply chains: A Random Forest--SHAP workflow with multi-model benchmarking on the DataCo dataset,'' \emph{Modern Supply Chain Research and Applications}, vol. 8, no. 3, pp. 419--433, 2026, doi: 10.1108/MSCRA-04-2026-0035.
+\bibitem{artifact} SupplyPulse project, ``SupplyPulse: Supply-chain planning software and evaluation artifacts,'' GitHub, revision d500107, 2026. [Online]. Available: \url{https://github.com/Vis-07/supplypulse/tree/d500107}
+\bibitem{gabellini} M. Gabellini, A. Regattieri, M. Bortolini, and F. G. Galizia, ``Investigating the potential of machine learning and deep learning models in probabilistic supply risk forecasting: A case study in the automotive sector,'' \emph{IFAC-PapersOnLine}, vol. 59, no. 10, pp. 2957--2962, 2025, doi: 10.1016/j.ifacol.2025.09.497.
+\bibitem{wang} C. Wang, Z. Guo, and F. Shi, ``Tipping point or false alarm? An interpretable machine learning framework for early warning of supply chain disruptions under multi-source uncertainty,'' \emph{Applied Sciences}, vol. 16, no. 13, Art. no. 6457, 2026, doi: 10.3390/app16136457.
+\bibitem{saito} T. Saito and M. Rehmsmeier, ``The precision-recall plot is more informative than the ROC plot when evaluating binary classifiers on imbalanced datasets,'' \emph{PLoS ONE}, vol. 10, no. 3, Art. no. e0118432, 2015, doi: 10.1371/journal.pone.0118432.
+\bibitem{olist} Olist, ``Brazilian e-commerce public dataset by Olist,'' Kaggle. [Online]. Available: \url{https://www.kaggle.com/datasets/olistbr/brazilian-ecommerce}
+\bibitem{dataco} F. Constante, F. Silva, and A. Pereira, ``DataCo smart supply chain for big data analysis,'' Mendeley Data, ver. 5, 2019, doi: 10.17632/8gx2fvg2k6.5.
+\bibitem{portwatch} International Monetary Fund, ``PortWatch.'' [Online]. Available: \url{https://portwatch.imf.org/}
+\end{thebibliography}
+\end{document}

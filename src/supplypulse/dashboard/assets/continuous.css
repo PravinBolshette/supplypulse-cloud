@@ -1,0 +1,7 @@
+.live-workspace,#live-page { min-width:0 }
+.live-bar { margin-bottom: 1.25rem; padding: 0.9rem 1.2rem; border-left: 4px solid #0c7666; }
+.live-bar summary { color: #075f54; cursor:pointer; font-weight:600 }
+.live-bar input { margin: 0 .6rem .5rem 0; padding:.5rem; border:1px solid #95ada8; border-radius:.4rem }
+#live-notifications { margin-bottom:.3rem }
+#live-notifications strong,#live-edit-warning {color:#9d3219}
+#live-notifications a {margin-right:.65rem}

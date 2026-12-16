@@ -27,7 +27,7 @@ Use Docker Compose v2 on a fresh local installation. The default Compose file us
    docker compose -p supplypulse_jury --profile app ps
    ```
 
-   The restore should print `Loaded 6,341 synthetic case and supporting rows.` The host PostgreSQL port is 55432; both application containers connect to `postgres:5432` on their internal network. API startup seeds the local employee directory when it is empty.
+   The restore should print `Loaded 6,341 sample rows and 972 historical receipts.` The host PostgreSQL port is 55432. Both application containers connect to `postgres:5432` on their internal network. API startup seeds the local employee directory when it is empty.
 
 3. For later sessions on the same volume, run only `docker compose -p supplypulse_jury --profile app up -d api dashboard`. Keep the volume so the demo records and any rehearsed decisions persist. Sign in at [localhost:8050/login](http://localhost:8050/login).
 
@@ -109,6 +109,17 @@ python scripts/order_warning_pilot.py record --warehouse W01 --start 2026-10-31 
 Open **Alerts**, choose **Order · shadow**, and select **PO009861**. On 31 October the rule projected that W01 would need four units of C246 from that order by 3 November. Its planned arrival was too late. The inbox gives 2 November as the action date, allowing one day to arrange supply. The score describes the fraction of the required units that lack a timely receipt.
 
 Select an investigation outcome, enter a review note and save it. Refresh the case and open **Decision history**. Rerunning the command returns `already recorded` and preserves the case and its review. The result uses the compact synthetic fixture. [Later-period evaluation](../ORDER_WARNINGS.md) · [Warehouse pilot procedure](../WAREHOUSE_ERP_PILOT.md)
+
+## Present the continuous version
+
+Use the [connected setup](../../CONTINUOUS.md) in its own workspace. The six-component case above is a repeatable snapshot. The expanded workspace starts with all 61 suppliers and nine warehouses. Dates, open cases and scores change as the simulated factory advances. Use the [PowerPoint](SupplyPulse_Jury.pptx) or [PDF](SupplyPulse_Jury.pdf) alongside these steps.
+
+1. On **Overview**, note the operating day. Select a warehouse, open a component alert and compare its original score with the current one.
+2. In **Inventory & Demand**, show the stock balance and an open purchase order. In a disposable practice copy, record a partial receipt. Wait for recalculation and check the new balance, remaining order and current score. A small delivery may leave the component at high risk.
+3. Open **Alerts & Actions** in separate planner and manager sessions. Submit a proposal, return it with a reason, revise it and approve it. Approval does not add units to inventory.
+4. On **Data Health**, show the earliest and latest public dates and distinguish the number of observations from later revisions. Compare the public dates with the simulated day.
+5. In **Model Validation**, identify the version currently serving each task. Explain why the supplier model stayed unchanged when no recent disruption occurred. Slide 16 uses a separate controlled experiment.
+6. Use slide 17 to explain the local recovery and load tests. The 125 days were simulated. No long-duration availability result is claimed.
 
 ## Offline presentation assets
 

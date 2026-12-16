@@ -16,6 +16,7 @@ _SCOPE = """
     WITH scoped AS (
         SELECT * FROM dwh.fact_orders WHERE po_date <= :last
            AND (CAST(:component_id AS TEXT) IS NULL OR component_id=:component_id)
+           AND (CAST(:components AS TEXT[]) IS NULL OR component_id=ANY(CAST(:components AS TEXT[])))
            AND (CAST(:warehouse_id AS TEXT) IS NULL OR warehouse_id=:warehouse_id)
     )
 """
@@ -23,8 +24,14 @@ _ORDERS = _SCOPE + """
     SELECT o.order_id, o.supplier_id, o.component_id, o.warehouse_id, o.po_date,
            r.source_updated_at, r.qty_ordered, r.promised_date, r.qty_received, r.status, r.batch_id
     FROM scoped o JOIN (
-        SELECT order_id,source_updated_at,qty_ordered,promised_date,qty_received,status,batch_id
-          FROM dwh.order_plan_revision
+        SELECT h.order_id,h.source_updated_at,h.qty_ordered,h.promised_date,h.qty_received,h.status,h.batch_id
+          FROM dwh.order_plan_revision h JOIN scoped p USING(order_id)
+          WHERE p.source IS DISTINCT FROM 'synthetic_erp' OR p.source_updated_at IS NULL
+             OR h.source_updated_at < p.source_updated_at
+        -- The original fixture can contain projected order states after a factory receipt.
+        -- The dated factory balance supersedes projections, including same-day collisions.
+        UNION ALL SELECT order_id,source_updated_at,qty_ordered,promised_date,qty_received,status,batch_id
+          FROM scoped WHERE source='synthetic_erp' AND source_updated_at IS NOT NULL
         UNION ALL SELECT * FROM dwh.legacy_order_plan
     ) r USING (order_id)
     WHERE (r.source_updated_at AT TIME ZONE 'UTC')::date <= :last
@@ -126,10 +133,10 @@ def _plan_rows(orders, shipments, first, last):
                        current_order.batch_id, batch, batches)
 
 
-def receipt_plan_history(engine_or_connection, first_day, last_day, *, component_id=None, warehouse_id=None):
+def receipt_plan_history(engine_or_connection, first_day, last_day, *, component_id=None, warehouse_id=None, components=None):
     """One row per outstanding allocation and day, including undated or unsized supply."""
     first, last = pd.Timestamp(first_day).date(), pd.Timestamp(last_day).date()
-    params = {"last": last, "component_id": component_id, "warehouse_id": warehouse_id}
+    params = {"last": last, "component_id": component_id, "warehouse_id": warehouse_id, "components": components}
     orders = pd.read_sql(text(_ORDERS), engine_or_connection, params=params)
     shipments = pd.read_sql(text(_LOTS), engine_or_connection, params=params)
     for frame in (orders, shipments):
@@ -146,9 +153,10 @@ def receipt_plan_history(engine_or_connection, first_day, last_day, *, component
     return result.reset_index(drop=True)
 
 
-def outstanding_receipts(engine_or_connection, as_of, *, component_id=None, warehouse_id=None):
+def outstanding_receipts(engine_or_connection, as_of, *, component_id=None, warehouse_id=None, components=None):
     """Return the shared supply plan at the close of one operating day."""
-    plan = receipt_plan_history(engine_or_connection, as_of, as_of, component_id=component_id, warehouse_id=warehouse_id)
+    plan = receipt_plan_history(engine_or_connection, as_of, as_of, component_id=component_id,
+                                warehouse_id=warehouse_id, components=components)
     return plan.drop(columns="date")
 
 

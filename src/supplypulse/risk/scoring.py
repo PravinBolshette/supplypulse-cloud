@@ -59,10 +59,10 @@ def supplier_subscores(su: pd.DataFrame, inventory_exposure: pd.Series | None = 
     return sub
 
 
-def get_supplier_rule_weights() -> dict[str, float]:
+def get_supplier_rule_weights(directory=None) -> dict[str, float]:
     from supplypulse.models.bundles import active_directory
     from supplypulse.models.common import MODEL_DIR
-    p = active_directory(MODEL_DIR) / "learned_supplier_weights.json"
+    p = (directory or active_directory(MODEL_DIR)) / "learned_supplier_weights.json"
     if p.exists():
         try:
             with open(p) as f:

@@ -180,12 +180,10 @@ def _dq(as_of: date | None = None, small: bool = False):
 
 
 def _train(as_of: date | None = None, small: bool = False):
+    from supplypulse.models.candidate import CORE_STEPS, train_candidate
     if os.getenv("ENVIRONMENT") == "production":
-        from supplypulse.models.candidate import train_candidate
         return train_candidate()
-    from supplypulse.models.train import main
-    main()
-    return "models trained"
+    return train_candidate([*CORE_STEPS, "public"])
 
 
 def _forecast(as_of: date | None = None, small: bool = False):

@@ -11,7 +11,7 @@ def filters(status=None, level=None, warehouse=None, entity=None, kind=None):
     return {
         key: str(value).strip()
         for key, value in (
-            ("status", status),
+            ("mine", "true") if status == "My cases" else ("status", status),
             ("level", level),
             ("warehouse_id", warehouse),
             ("entity_id", entity),
@@ -26,25 +26,39 @@ def fetch(api, selected, page, size=PAGE_SIZE):
 
 
 def figures(row):
-    live = row["entity_type"] in ("component", "supplier") and row["status"] != "resolved" and not row.get("is_shadow")
+    live = row.get("entity_type") in ("component", "supplier") and row.get("status") != "resolved" and not row.get("is_shadow")
     source = (row.get("current") or {}) if live else row
     return source.get("planning_context") or {}, source.get("expected_loss"), live
 
 
-def export_all(api, selected):
+def delay_for(row):
+    """Only current component cases have a comparable delivery scenario."""
+    if row.get("entity_type") == "component" and figures(row)[2]:
+        return (row.get("current") or {}).get("delay_test") or {}
+    return {}
+
+
+def export_snapshot(api, selected):
     first = fetch(api, selected, 1, 1000)
     if "_error" in first:
         raise ValueError("Alert export unavailable. Retry after the service recovers.")
+    stamp = first.get("current_as_of") or first.get("age_reference")
     rows = list(first["alerts"])
     total = first["total"]
     for page in range(2, (total + 999) // 1000 + 1):
         response = fetch(api, selected, page, 1000)
         if "_error" in response or response["total"] != total:
             raise ValueError("The alert list changed or became unavailable. Retry the export.")
+        if (response.get("current_as_of") or response.get("age_reference")) != stamp:
+            raise ValueError("The operating date changed during export. Refresh and retry.")
         rows.extend(response["alerts"])
     if len(rows) != total or len({row["alert_id"] for row in rows}) != total:
         raise ValueError("The result changed during export. Refresh and retry.")
-    return rows
+    return rows, stamp
+
+
+def export_all(api, selected):
+    return export_snapshot(api, selected)[0]
 
 
 def evidence_age(observation, reference):

@@ -114,6 +114,55 @@ def test_real_connection_with_reserved_password_characters():
         conn.close()
 
 
+def test_proposal_revisions_and_role_boundaries(test_alert, monkeypatch):
+    import json
+    from contextlib import closing
+
+    from fastapi.testclient import TestClient
+
+    from supplypulse.api import main
+
+    aid = test_alert["alert_id"]
+    option = dict(action_type="accept_risk", title="Monitor", description="Review daily", estimated_cost=0,
+                  estimated_saving=0, net_savings=0, roi_pct=None, is_recommended=True)
+    with closing(get_connection()) as conn, conn, conn.cursor() as cur:
+        cur.execute("UPDATE serving.alerts SET prescriptive_action_options=%s WHERE alert_id=%s",
+                    (json.dumps([option]), aid))
+    user = main.UserContext(user="test-planner", role="planner")
+    monkeypatch.setitem(main.app.dependency_overrides, main.get_current_user, lambda: user)
+    client = TestClient(main.app)
+    path = f"/v1/alerts/{aid}/proposals"
+    assert client.post(f"/v1/alerts/{aid}/claim").status_code == 200
+    proposal = dict(action_type="accept_risk", rationale="Monitor until Friday", previous_revision=0)
+    decision = dict(decision="rejected", revision=1, note="Add review frequency", confirm=True)
+    assert client.post(path, json={**proposal, "action_type": "missing"}).status_code == 422
+    assert client.post(path, json=proposal).status_code == 200
+    assert client.post(path, json=proposal).status_code == 409
+    assert client.post(path + "/decision", json=decision).status_code == 403
+    user = main.UserContext(user="test-manager", role="manager")
+    assert aid in [p["alert_id"] for p in client.get("/v1/proposals").json()["proposals"]]
+    assert client.post(f"/v1/alerts/{aid}/approve-action", json={"confirm": True, "decision": "approve",
+                                                                "action_type": "accept_risk"}).status_code == 409
+    assert client.post(path + "/decision", json={**decision, "note": ""}).status_code == 422
+    assert client.post(path + "/decision", json=decision).status_code == 200
+    user = main.UserContext(user="other-planner", role="planner")
+    assert aid not in [p["alert_id"] for p in client.get("/v1/proposals").json()["proposals"]]
+    proposal.update(previous_revision=1, rationale="Monitor twice daily")
+    assert client.post(path, json=proposal).status_code == 403
+    user = main.UserContext(user="test-planner", role="planner")
+    assert client.post(path, json=proposal).json()["revision"] == 2
+    user = main.UserContext(user="test-manager", role="manager")
+    assert client.post(path + "/decision", json=decision).status_code == 409
+    decision.update(revision=2, decision="approved", note="Agreed")
+    assert client.post(path + "/decision", json=decision).status_code == 200
+    assert client.post(path + "/decision", json=decision).status_code == 409
+    assert aid not in [p["alert_id"] for p in client.get("/v1/proposals").json()["proposals"]]
+    result = client.get(f"/v1/alerts/{aid}/action").json()
+    assert result["state"] == "approved"
+    assert [r["decision"] for r in result["revisions"]] == ["approved", "rejected"]
+    assert "assigned" in result["next_states"]
+
+
 def test_mitigation_requires_details_and_manager_verification(test_alert):
     from types import SimpleNamespace
 
@@ -123,6 +172,10 @@ def test_mitigation_requires_details_and_manager_verification(test_alert):
     from supplypulse.api.actions import build_router
     from supplypulse.api.main import _audit
     user = SimpleNamespace(user="audit-lifecycle", role="planner")
+    test_alert["assigned_owner"] = user.user
+    with get_connection() as seed, seed.cursor() as cur:
+        cur.execute("UPDATE serving.alerts SET assigned_owner=%s WHERE alert_id=%s", (user.user, test_alert["alert_id"]))
+    seed.close()
     app = FastAPI()
     app.include_router(build_router(lambda permission: lambda: user, lambda aid: test_alert, _audit))
     client = TestClient(app)
@@ -137,6 +190,9 @@ def test_mitigation_requires_details_and_manager_verification(test_alert):
         with conn.cursor() as cur:
             cur.execute("INSERT INTO serving.mitigation_actions(alert_id,state) VALUES (%s,'approved')", (test_alert["alert_id"],))
         conn.commit()
+        user.user = "not-owner"
+        assert client.get(path).json()["next_states"] == []
+        user.user = "audit-lifecycle"
         assert client.get(path).json()["next_states"] == ["assigned", "cancelled"]
         assert client.patch(path, json={"state": "assigned", "confirm": True}).status_code == 422
         assert client.patch(path, json={"state": "assigned", "owner": "audit-planner", "due_date": "2026-12-01", "confirm": True}).status_code == 200
@@ -342,3 +398,41 @@ def test_alert_failure_rolls_back_notification(monkeypatch):
             assert cur.fetchone()[0] == 0
     finally:
         conn.close()
+
+
+def test_case_handoff_blocks_stale_planner_writes(test_alert, monkeypatch):
+    from fastapi.testclient import TestClient
+
+    from supplypulse.api import main
+
+    aid = test_alert["alert_id"]
+    path = f"/v1/alerts/{aid}"
+    client = TestClient(main.app)
+    user = main.UserContext(user="manager-test", role="manager")
+    monkeypatch.setitem(main.app.dependency_overrides, main.get_current_user, lambda: user)
+    from supplypulse.users_db import seed_demo_employees_if_dev
+    seed_demo_employees_if_dev()
+    directory = client.get("/v1/case-planners").json()["planners"]
+    planner = directory[0]["username"]
+    user = main.UserContext(user="other-buyer", role="planner")
+    assert client.post(path + "/claim").status_code == 200
+    assignment = {"expected_owner": user.user, "planner": planner}
+    assert client.post(path + "/assign", json=assignment).status_code == 403
+    user = main.UserContext(user="manager-test", role="manager")
+    assert client.post(path + "/assign", json={**assignment, "planner": "missing-user"}).status_code == 422
+    assert client.post(path + "/assign", json=assignment).status_code == 200
+    assert client.post(path + "/assign", json=assignment).status_code == 409
+    user = main.UserContext(user="other-buyer", role="planner")
+    assert client.post(path + "/claim").status_code == 409
+    review = {"outcome": "confirmed_risk"}
+    assert client.put(path + "/review", json=review).status_code == 403
+    for endpoint in ("acknowledge", "snooze", "resolve"):
+        body = {"confirm": True, "note": "stale tab"}
+        if endpoint == "snooze":
+            body["snooze_days"] = 7
+        assert client.post(path + "/" + endpoint, json=body).status_code == 403
+    assert client.patch(path + "/action", json={"state": "assigned", "confirm": True}).status_code == 403
+    assert client.post(path + "/promises", json={"order_id": "PO", "promised_units": 5,
+                                                 "due_date": "2026-12-20"}).status_code == 403
+    user = main.UserContext(user=planner, role="planner")
+    assert client.put(path + "/review", json=review).status_code == 200

@@ -8,6 +8,28 @@ Imagine a warehouse with **16 valves left**. It uses **10 a day**, and a deliver
 
 ![SupplyPulse planner overview showing six open alerts and the pressure control valve as the first priority](docs/overview.png)
 
+## Continuous updates across warehouses
+
+[Start the connected workspace](CONTINUOUS.md) to try a moving operating date, an independent simulated ERP client, CSV and Excel imports, authenticated updates, optional public feeds, automatic dashboard refresh and model checks. The warehouse activity is synthetic. Public observations have their own real publication dates. Use a separate practice database to keep the original case unchanged.
+
+- [Import older public observations](CONTINUOUS.md#extend-public-history) and see how Data Health counts revisions.
+- [Test supplier model selection](CONTINUOUS.md#check-supplier-selection) without changing the installed model.
+- [Read the verification results](KAFKA_TESTING.md#extended-checks-on-13-december-2026) for all four roles, recovery and model selection.
+
+## Optional Kafka exercise
+
+**[Run the simulated factory](KAFKA_SETUP.md#simulated-factory)** to move beyond the fixed 31 October 2026 snapshot. Each message advances all warehouses by one day. Demand consumes stock, low inventory triggers purchase orders, and shipments arrive on time or late. Watch the date, risk scores, alerts and exposure change on Overview. Open Data Health to see each day's stock movements. This mode uses synthetic records in a separate database. It does not connect to a company's live systems.
+
+**Live factory activity** on Overview shows the last eight completed operations with recorded stock and risk changes for the operating day and warehouse selection. Click a part to inspect inventory. An ETA change can leave the physical count unchanged.
+
+In the running factory, the admin's Light, Normal and Busy settings allow up to one, three and five distinct component–warehouse pairs per check. Kafka delivers each command separately. Operations are processed in sequence. A check can have fewer events when no more orders, shipments or sales are eligible. Demand surges group previously budgeted units. Total extra sales remain capped at 25% of typical daily usage per stockpoint, rounded up.
+
+The continuous factory can issue an early warning at the next score update when a component is critical, has at most one day of stock at positive usage, meets the score threshold and has at least two signals (or the configured minimum if higher). Cooldowns and existing cases still apply. Historical benchmark results use the original alert policy.
+
+Use [the Kafka setup guide](KAFKA_SETUP.md) to run a separate, writable copy of the synthetic portfolio. The standard startup below works without Kafka. In **Data Health → Real-Time Event Monitoring**, an administrator can start or pause the simulator. Planners can watch shipment, inventory, supplier and demand updates, compare scores and open resulting alerts. Kafka carries messages. SupplyPulse runs the saved predictors and alert rules. All example events are simulated.
+
+[Architecture and viva example](KAFKA_ARCHITECTURE.md) · [Reproduce the alert](KAFKA_TESTING.md) · [Implementation report](KAFKA_REPORT.md)
+
 ## Run locally
 
 The quickest way to explore SupplyPulse is with the included **31 October 2026** snapshot. The team generated the company records. A historical Suez traffic observation comes from IMF PortWatch. You can run the example without company files, API keys, a local Python installation or model training.
@@ -64,7 +86,9 @@ docker compose -p supplypulse_jury --profile app run --rm --no-deps api python s
 docker compose -p supplypulse_jury --profile app run --rm --no-deps api python scripts/restore_industry_case.py
 ```
 
-The first three commands build the app, start PostgreSQL and create the database tables. The first restore should print **Loaded 6,341 synthetic case and supporting rows.** The second adds the Rotterdam valve case, calculates its risk and prints the alert link.
+The first three commands build the app, start PostgreSQL and create the database tables. The first restore should print **Loaded 6,341 sample rows and 972 historical receipts.** The second adds the Rotterdam valve case, calculates its risk and prints the alert link.
+
+For an existing October sample, use the same Compose project and database as before. Rebuild the images and run the database upgrade above, then restart the app. Skip both restore commands. Migration 025 adds the original seven suppliers’ delivery history without changing stock or creating purchase orders. See the [integration checks](docs/INTEGRATION_CHECK_2026-12-14.md) for the upgrade and model replay results.
 
 ### 4. Start the app and sign in
 
@@ -112,11 +136,15 @@ The backup order reduces the expected shortage by **100 valves**. It arrives on 
 
 | Question | Where to look |
 | --- | --- |
-| What needs attention first? | **Overview** ranks alerts and shows supplier and port locations. **Alerts & Actions** lets you inspect evidence, claim an alert, snooze it or record a resolution. |
+| What needs attention first? | **Overview** ranks alerts and shows supplier and port locations. **Alerts & Actions** lets planners select **Take ownership** on an unclaimed alert. Use **Status → My cases** to see your assignments. Other planners can inspect the case. Only the assigned planner can submit a proposal or make planner edits. Managers and admins can reassign an active case and review proposals. |
 | How long will stock last? | **Inventory & Demand** compares stock on hand, safety stock and expected demand. |
 | What is causing the delay? | **Orders**, **Shipments** and **Suppliers** show promised dates, deliveries and supplier performance. |
 | What can we do about it? | **Scenario Lab** compares the current plan, a disruption and a response. **Executive Scorecard** summarizes supplier risk and exposure. |
 | Can I trust the inputs? | **Data Health** shows source dates, gaps and import checks. **Model Validation** compares predictions with recorded outcomes and simpler methods. |
+
+**When will I see another user's changes?** Overview checks for updates every 10 seconds while open. It keeps your applied warehouse and refreshes the cards, priority alerts and any expanded stockpoint table together. Use **Apply and refresh** to change warehouse or check immediately. A delivery can cause a second update when the background scoring job finishes.
+
+**Why does Model Validation show a saved date?** The page can show a dated PortWatch replay and Olist summary while it calculates results from local files. The graphs and seller rows update automatically when ready. Each API worker reuses the historical results until the input files change or the worker restarts. Without the raw files, the page identifies the saved results it can show.
 
 **Why are there more risks than alerts?** The 0–100 component score combines stock levels, days of cover, overdue orders, supplier performance and a model estimate. A score of 74.8 indicates high risk. It does not mean a 74.8% chance of running out. The default component alert requires a score of at least 65 and two or more warning signals on each of two consecutive days. A high score can appear before an alert opens.
 

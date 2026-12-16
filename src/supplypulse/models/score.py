@@ -21,6 +21,7 @@ from supplypulse.db import get_connection, get_engine
 from supplypulse.ingestion.common import copy_df
 from supplypulse.models.common import (
     MODEL_DIR,
+    REFERENCE_MODEL_DIR,
     apply_platt_calibration,
     clf_metrics,
     resolve_first_scored_day,
@@ -37,10 +38,10 @@ FIRST_SCORED_DAY = 120      # earlier days lack a 90-120 day history for the bas
 class StockpointModel:
     """Load only the verified inventory predictor for receipt-time scoring."""
 
-    def __init__(self):
+    def __init__(self, *, reference=False):
         from supplypulse.models.bundles import active_directory, verify
         from supplypulse.models.provenance import stockpoint_version
-        directory = active_directory(MODEL_DIR)
+        directory = REFERENCE_MODEL_DIR if reference else active_directory(MODEL_DIR)
         if (directory / "manifest.json").exists():
             verify(directory)
         self.directory = directory
@@ -61,10 +62,10 @@ class StockpointModel:
 class Models(StockpointModel):
     """Loads every saved model once."""
 
-    def __init__(self):
+    def __init__(self, *, reference=False):
         from supplypulse.models.provenance import identity
 
-        super().__init__()
+        super().__init__(reference=reference)
         directory = self.directory
         self.sup_feats = json.load(open(directory / "supplier_features.json"))
         self.sup_model_type = "xgb"
@@ -203,22 +204,8 @@ def score_open_shipments(eng, su, M, last):
     return tr
 
 
-def score_all(as_of: date | str | None = None) -> dict:
-    as_of = as_of or os.getenv("PIPELINE_AS_OF_DATE")
-    eng = get_engine()
-    M = Models()
-    sp = pd.read_sql("SELECT * FROM features.stockpoint_daily", eng, parse_dates=["as_of_date"])
-    su = pd.read_sql("SELECT * FROM features.supplier_daily", eng, parse_dates=["as_of_date"])
-    t0 = sp.as_of_date.min()
-    first_day = resolve_first_scored_day(int((sp.as_of_date.max() - t0).days))
-    sp = sp[(sp.as_of_date - t0).dt.days >= first_day].reset_index(drop=True)
-    su = su[(su.as_of_date - t0).dt.days >= first_day].reset_index(drop=True)
-
-    if as_of:
-        cutoff = pd.Timestamp(as_of)
-        sp = sp[sp.as_of_date <= cutoff].reset_index(drop=True)
-        su = su[su.as_of_date <= cutoff].reset_index(drop=True)
-
+def score_frames(eng, M, sp, su, *, links=None):
+    """Shared batch and incremental inference on aligned stockpoint and supplier dates."""
     # ---- supplier-level ML + anomaly ----
     su["p_delay"] = M.p_sup(su)
     su["anomaly"] = M.anomaly(su)
@@ -234,7 +221,8 @@ def score_all(as_of: date | str | None = None) -> dict:
     sp["anomaly_score"] = sp.anomaly.fillna(0.0)
 
     # ---- supplier inventory exposure: share-weighted stockpoint inventory risk of what they supply ----
-    sc = pd.read_sql("SELECT supplier_id, component_id, share_pct FROM dwh.supplier_components", eng)
+    sc = links if links is not None else pd.read_sql(
+        "SELECT supplier_id, component_id, share_pct FROM dwh.supplier_components", eng)
     s_inv = 100 * S.clip01((1.3 - sp.inv_vs_safety) / 1.3) * sp.criticality / 3.0
     tmp = sp[["as_of_date", "component_id"]].assign(exp=s_inv.to_numpy()).merge(sc, on="component_id")
     tmp["w_exp"] = tmp.exp * tmp.share_pct
@@ -255,6 +243,26 @@ def score_all(as_of: date | str | None = None) -> dict:
     comp["tti_days"] = sp.groupby(["component_id", "as_of_date"]).tti_days.min().reindex(
         pd.MultiIndex.from_frame(comp[["component_id", "as_of_date"]])).to_numpy()
 
+    return sp, su, comp
+
+
+def score_all(as_of: date | str | None = None) -> dict:
+    as_of = as_of or os.getenv("PIPELINE_AS_OF_DATE")
+    eng = get_engine()
+    M = Models()
+    sp = pd.read_sql("SELECT * FROM features.stockpoint_daily", eng, parse_dates=["as_of_date"])
+    su = pd.read_sql("SELECT * FROM features.supplier_daily", eng, parse_dates=["as_of_date"])
+    t0 = sp.as_of_date.min()
+    first_day = resolve_first_scored_day(int((sp.as_of_date.max() - t0).days))
+    sp = sp[(sp.as_of_date - t0).dt.days >= first_day].reset_index(drop=True)
+    su = su[(su.as_of_date - t0).dt.days >= first_day].reset_index(drop=True)
+
+    if as_of:
+        cutoff = pd.Timestamp(as_of)
+        sp = sp[sp.as_of_date <= cutoff].reset_index(drop=True)
+        su = su[su.as_of_date <= cutoff].reset_index(drop=True)
+
+    sp, su, comp = score_frames(eng, M, sp, su)
     # ---- in-transit shipments at the last day ----
     last = su.as_of_date.max()
     tr = score_open_shipments(eng, su, M, last)

@@ -66,6 +66,13 @@
   color: var(--ink); padding: 11px 12px; border-color: var(--line); vertical-align: top;
 }
 .planner-workspace .ops-table td small, .planner-workspace .ops-action-comparison small { display: block; color: var(--muted); }
+.planner-workspace .planner-inbox td small.inbox-basis {
+  display: table; font-size: 12px; font-weight: 650; padding: 2px 7px; margin-top: 4px;
+  border-radius: 5px; background: #dcf5ec; color: #095c4b;
+}
+.planner-workspace .planner-inbox td small.inbox-basis.historical { background: #e9edf3; color: #45546b; }
+.planner-workspace .planner-inbox td small.delay-value { color: #88420c; font-weight: 600; }
+.planner-inbox .ops-table tr:has(.inbox-basis.historical) { background: #f8fafc; }
 .planner-workspace .ops-action-comparison td:nth-child(3) { text-align: right; }
 .planner-workspace .ops-action-comparison td:nth-child(4) { text-align: left; }
 .planner-workspace .ops-action-comparison .ops-benefit-label { color: var(--jade); }
